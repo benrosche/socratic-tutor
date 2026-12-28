@@ -3,14 +3,13 @@ import crypto from 'node:crypto';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { tutorActivity } from '../dashboard.js';
-import { listCourses } from '../db.js';
 import { normalizeStudent } from '../usernames.js';
 import type { PortalConfig } from './config.js';
 import {
-    addExercise, assignments, claimRosterEntries, classTable, createSession, deleteSession, dueFor, editExercise, ExerciseProblem, exercises, exerciseStates,
-    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, issueToken, nextTaskId, peopleForAccount, revokeToken,
-    roster, saveFeedback, sessionAccount, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo,
-    type Assignment, type Exercise, type Person, type Summary,
+    addExercise, assignments, claimRosterEntries, classTable, createCourse, createSession, deleteSession, dueFor, editExercise, ExerciseProblem, exercises, exerciseStates,
+    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, hasClass, issueToken, landingCourse, markOpened, nextTaskId, peopleForAccount, renameCourse, revokeToken,
+    roster, saveFeedback, sessionAccount, setArchived, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo,
+    type Assignment, type Exercise, type Membership, type Person, type Summary,
 } from './data.js';
 import { bulkZip, downloadName, sendFile } from './downloads.js';
 import { exerciseTemplate, readExercise } from './homework.js';
@@ -20,7 +19,11 @@ import { formatExact, formatTime, isPast, parseLocal, toLocalInput } from './tim
 import { acceptUpload, inspect, MAX_BYTES, UploadProblem } from './upload.js';
 
 interface Locals {
-    me: Person;
+    me: Membership;
+    /** All courses of whoever is signed in. */
+    mine: Membership[];
+    /** Whether this course has students or homework, not only the tutor. */
+    classroom: boolean;
 }
 type PortalResponse = Response<unknown, Locals & Record<string, unknown>>;
 
@@ -84,6 +87,18 @@ export function portalRouter(config: PortalConfig): Router {
     const show = (res: Response, title: string, body: Html, status = 200): void => {
         res.status(status).type('html').send(page({ title, body }));
     };
+
+    /** The line above every page: which course this is, the way to the others, and signing out. */
+    const topLine = (mine: Membership[], me?: Membership): Html => {
+        const name = me?.title ?? 'Course portal';
+        const others = mine.filter((m) => !m.archived && m !== me);
+        const canSwitch = me && (mine.length > 1 || mine.some((m) => m.role === 'owner'));
+        return html`<header>${canSwitch
+            ? html`<details class="courses"><summary>${name}</summary><div class="list">
+                ${others.map((m) => html`<a href="${home(m)}">${m.title}</a>`)}<a class="all" href="/portal/courses">Your courses</a></div></details>`
+            : html`<strong>${name}</strong>`}
+            <form method="post" action="/portal/logout"><span class="muted">${mine[0].github}</span><button class="quiet">Sign out</button></form></header>`;
+    };
     const account = async (req: Request) => {
         const id = readCookie(req, SESSION);
         return id ? sessionAccount(id, now()) : null;
@@ -91,14 +106,9 @@ export function portalRouter(config: PortalConfig): Router {
 
     router.get('/', async (req, res) => {
         const who = await account(req);
-        const courses = who ? await peopleForAccount(who.id) : [];
-        if (courses.length === 1) {
-            res.redirect(303, home(courses[0]));
-            return;
-        }
-        if (courses.length > 1) {
-            show(res, 'Your courses', html`<h1>Your courses</h1>
-                ${courses.map((p) => html`<a class="card" href="${home(p)}">${p.course}</a>`)}`);
+        const landing = who && landingCourse(await peopleForAccount(who.id));
+        if (landing) {
+            res.redirect(303, home(landing));
             return;
         }
         show(res, 'Course portal', html`<h1>Course portal</h1>
@@ -161,13 +171,92 @@ export function portalRouter(config: PortalConfig): Router {
         res.redirect(303, '/portal');
     });
 
+    const notFound = (res: Response): void =>
+        show(res, 'Not found', html`<h1>Page not found</h1><p><a href="/portal">Go to the portal</a></p>`, 404);
+
+    const field = (req: Request, name: string): string => {
+        const value: unknown = req.body?.[name];
+        return typeof value === 'string' ? value : '';
+    };
+
+    // --- the list of courses ---------------------------------------------------------
+
+    const showCourses = (res: Response, mine: Membership[], problem?: { text: string; name: string; id: string }): void => {
+        const card = (m: Membership): Html => html`<div class="card">
+            <div class="top"><a href="${home(m)}"><strong>${m.title}</strong></a><span class="muted">${m.role}</span></div>
+            ${m.role === 'owner' && html`<div class="muted">${m.course}</div>
+            <div class="row"><form method="post" action="/portal/courses/${m.course}/${m.archived ? 'restore' : 'archive'}">
+                <button class="quiet">${m.archived ? 'Restore' : 'Archive'}</button></form>
+            <details><summary>Rename</summary><form class="row" method="post" action="/portal/courses/${m.course}/rename">
+                <input type="text" name="name" value="${m.title}" maxlength="80" required aria-label="New name"><button class="quiet">Save</button></form></details></div>`}</div>`;
+        const archived = mine.filter((m) => m.archived);
+        const current = mine.filter((m) => !m.archived);
+        const owns = mine.some((m) => m.role === 'owner');
+
+        res.status(problem ? 400 : 200).type('html').send(page({
+            title: 'Your courses',
+            nav: topLine(mine),
+            body: html`<h1>Your courses</h1>
+                ${problem && html`<div class="message problem" role="alert">${problem.text}</div>`}
+                ${current.length === 0 && html`<p class="muted">No current courses.</p>`}
+                ${current.map(card)}
+                ${archived.length > 0 && html`<h2>Archived</h2>
+                    <p class="muted">Everything in them can still be opened${owns && ', and the tutor keeps working'}.</p>${archived.map(card)}`}
+                ${owns && html`<h2>Add a course</h2>
+                <form method="post" action="/portal/courses">
+                    <p><label for="name">Name</label><input type="text" id="name" name="name" maxlength="80" required
+                        placeholder="Social Network Analysis, Fall 2027" value="${problem?.name ?? ''}"></p>
+                    <p><label for="id">Short name, for addresses. It cannot be changed later.</label><input type="text" id="id" name="id" maxlength="40" required
+                        placeholder="sna-2027-fall" value="${problem?.id ?? ''}"></p>
+                    <button>Add course</button></form>`}`,
+        }));
+    };
+
+    /** Runs a handler for someone signed in who is on at least one course list. */
+    const signedIn = (work: (req: Request, res: Response, mine: Membership[], githubId: number) => Promise<void> | void) =>
+        async (req: Request, res: Response): Promise<void> => {
+            const who = await account(req);
+            const mine = who ? await peopleForAccount(who.id) : [];
+            if (who && mine.length > 0) await work(req, res, mine, who.id);
+            else res.redirect(303, '/portal');
+        };
+
+    router.get('/courses', signedIn((_req, res, mine) => showCourses(res, mine)));
+
+    router.post('/courses', signedIn(async (req, res, mine, githubId) => {
+        const owner = mine.find((m) => m.role === 'owner');
+        if (!owner) {
+            notFound(res);
+            return;
+        }
+        const name = field(req, 'name').trim();
+        const id = field(req, 'id').trim().toLowerCase();
+        const problem = (message: string): void => showCourses(res, mine, { text: message, name, id });
+        if (!name || name.length > 80) problem('Please give the course a name of at most 80 characters.');
+        else if (!/^[a-z\d]+(-[a-z\d]+)*$/.test(id) || id.length < 3 || id.length > 40) {
+            problem('The short name needs 3 to 40 lowercase letters, digits, and single hyphens, such as sna-2027-fall.');
+        } else if (await createCourse(owner, githubId, id, name)) res.redirect(303, `/portal/c/${id}/staff/manage`);
+        else problem(`The short name ${id} is already taken.`);
+    }));
+
+    router.post('/courses/:course/:action', signedIn(async (req, res, mine) => {
+        const owned = mine.find((m) => m.course === req.params.course && m.role === 'owner');
+        const { action } = req.params;
+        if (!owned || !['archive', 'restore', 'rename'].includes(String(action))) {
+            notFound(res);
+            return;
+        }
+        if (action === 'rename') {
+            const name = field(req, 'name').trim().slice(0, 80);
+            if (name) await renameCourse(owned, name);
+        } else await setArchived(owned, action === 'archive');
+        res.redirect(303, '/portal/courses');
+    }));
+
     // --- inside a course -----------------------------------------------------------
 
     const course = Router({ mergeParams: true });
     router.use('/c/:course', course);
-
-    const notFound = (res: Response): void =>
-        show(res, 'Not found', html`<h1>Page not found</h1><p><a href="/portal">Go to the portal</a></p>`, 404);
 
     course.use(async (req: Request<{ course: string }>, res: PortalResponse, next: NextFunction) => {
         const who = await account(req);
@@ -177,12 +266,15 @@ export function portalRouter(config: PortalConfig): Router {
         }
         // Looked up again on every request, so a changed role or a removed student
         // takes effect immediately.
-        const me = (await peopleForAccount(who.id)).find((p) => p.course === req.params.course);
+        const mine = await peopleForAccount(who.id);
+        const me = mine.find((p) => p.course === req.params.course);
         if (!me) {
             notFound(res);
             return;
         }
-        res.locals.me = me;
+        const latest = Math.max(...mine.map((m) => m.opened_at?.getTime() ?? 0));
+        if (mine.length > 1 && (!me.opened_at || me.opened_at.getTime() < latest)) await markOpened(me.id, now());
+        Object.assign(res.locals, { me, mine, classroom: await hasClass(me.course) });
         next();
     });
 
@@ -195,21 +287,22 @@ export function portalRouter(config: PortalConfig): Router {
     const owner = only('owner');
 
     const send = (res: PortalResponse, active: string, title: string, body: Html, opts: { status?: number } = {}): void => {
-        const { me } = res.locals;
+        const { me, mine, classroom } = res.locals;
         // For staff, the pages reached through Manage keep Manage highlighted.
         if (isStaff(me) && ['people', 'homework', 'setup', 'exercises'].includes(active)) active = 'manage';
         const link = (key: string, path: string, label: string) =>
             html`<a class="${active === key ? 'on' : ''}" href="${home(me)}${path}">${label}</a>`;
-        const nav = html`<nav>
+        // A course that only runs the tutor has no use for Home and Feedback.
+        const nav = html`${topLine(mine, me)}<nav>
             ${isStaff(me)
-                ? [link('staff', '/staff', 'Home'), link('tutor', '/staff/tutor', 'Tutor'), link('feedback', '/feedback', 'Feedback'), link('manage', '/staff/manage', 'Manage')]
-                : [link('homework', '/homework', 'Homework'), link('feedback', '/feedback', 'Feedback'), link('setup', '/setup', 'Tutor setup')]}
-            <form method="post" action="/portal/logout"><span class="muted">${me.github}</span><button class="quiet">Sign out</button></form></nav>`;
+                ? [classroom && link('staff', '/staff', 'Home'), link('tutor', '/staff/tutor', 'Tutor'),
+                    classroom && link('feedback', '/feedback', 'Feedback'), link('manage', '/staff/manage', 'Manage')]
+                : [link('homework', '/homework', 'Homework'), link('feedback', '/feedback', 'Feedback'), link('setup', '/setup', 'Tutor setup')]}</nav>`;
         res.status(opts.status ?? 200).type('html').send(page({ title, nav, body }));
     };
 
     course.get('/', (_req, res: PortalResponse) => {
-        res.redirect(303, `${home(res.locals.me)}/${isStaff(res.locals.me) ? 'staff' : 'homework'}`);
+        res.redirect(303, `${home(res.locals.me)}/${!isStaff(res.locals.me) ? 'homework' : res.locals.classroom ? 'staff' : 'staff/tutor'}`);
     });
 
     // --- homework ---
@@ -434,11 +527,6 @@ install_tutor(
 
     // --- feedback ---
 
-    const field = (req: Request, name: string): string => {
-        const value: unknown = req.body?.[name];
-        return typeof value === 'string' ? value : '';
-    };
-
     const feedbackLimit = rateLimiter(10, 60);
 
     const showFeedback = async (res: PortalResponse, note?: { text: string; problem?: boolean; draft?: Request }): Promise<void> => {
@@ -553,14 +641,14 @@ install_tutor(
     });
 
     course.get('/staff/manage', staff, (_req, res: PortalResponse) => {
-        const { me } = res.locals;
+        const { me, classroom } = res.locals;
         const card = (path: string, title: string, text: string): Html =>
             html`<a class="card" href="${home(me)}${path}"><strong>${title}</strong><div class="muted">${text}</div></a>`;
         send(res, 'manage', 'Manage', html`<h1>Manage</h1>
             ${me.role === 'owner' && card('/staff/people', 'People',
                 'Who is in the course, their role, and whether they have signed in and set up the tutor.')}
-            ${card('/staff/exercises', 'Exercises', 'Add, edit, or delete the exercises of a homework.')}
-            ${card('/homework', 'Homework as students see it', 'The dates and exercises of each homework, and the upload form.')}
+            ${classroom && card('/staff/exercises', 'Exercises', 'Add, edit, or delete the exercises of a homework.')}
+            ${classroom && card('/homework', 'Homework as students see it', 'The dates and exercises of each homework, and the upload form.')}
             ${card('/setup', 'Tutor setup', 'Optional. An install command for you, to try the tutor the way students use it.')}`);
     });
 
@@ -578,17 +666,11 @@ install_tutor(
             </table></div>`);
     });
 
-    /** What students ask the tutor: the /dashboard numbers. Owners see every course on this server, instructors only this one. */
-    course.get('/staff/tutor', staff, async (req, res: PortalResponse) => {
+    /** What students ask the tutor: the /dashboard numbers, for this course. */
+    course.get('/staff/tutor', staff, async (_req, res: PortalResponse) => {
         const { me } = res.locals;
-        const courses = me.role === 'owner' ? (await listCourses()).map((c) => c.course) : [me.course];
-        const shown = req.query.show === undefined ? me.course : courses.find((c) => c === req.query.show);
-        if (!shown) {
-            notFound(res);
-            return;
-        }
-        const t = await tutorActivity(shown, (d) => toLocalInput(d).slice(0, 10));
-        const names = new Map((await roster(shown)).map((p) => [p.github, displayName(p)]));
+        const t = await tutorActivity(me.course, (d) => toLocalInput(d).slice(0, 10));
+        const names = new Map((await roster(me.course)).map((p) => [p.github, displayName(p)]));
         const who = (github: string): string => names.get(github) ?? github;
 
         const bars = (rows: { label: string; value: number; max: number; note?: string }[]): Html => html`<table class="bars">${rows.map((r) => html`<tr>
@@ -597,9 +679,7 @@ install_tutor(
         const named = (id: string, title: string | null): string => (title ? `${title} (${id})` : id);
 
         send(res, 'tutor', 'Tutor', html`<h1>What students ask the tutor</h1>
-            ${courses.length > 1 && html`<p class="row">Course: ${courses.map((c) =>
-                html`<a class="button ${c === shown ? '' : 'quiet'}" href="?show=${encodeURIComponent(c)}">${c}</a>`)}</p>`}
-            ${t.events.length === 0 ? html`<p class="muted">No questions in ${shown} yet.</p>` : html`
+            ${t.events.length === 0 ? html`<p class="muted">No questions yet.</p>` : html`
             <p>${t.events.length} questions from ${t.students.size} students about ${t.perTask.size} exercises.</p>
             ${part('Most questions', 'Exercises that students ask about most.',
                 bars(t.topTasks.map(([id, v]) => ({ label: named(id, v.title), value: v.n, max: t.maxTask }))))}

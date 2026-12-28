@@ -411,6 +411,18 @@ Sunday after the deadline. In between, work is accepted and marked late, unless 
 student has an extension. Solutions of notebooks named `*_homework` are never sent to
 a student's computer.
 
+### Courses
+
+Every page belongs to one course, and a role counts only in the course that gave it. The
+name at the top left leads to a person's other courses. Under "Your courses", an owner can
+add, rename, and archive courses. Archiving only moves a course in the portal's lists: its
+tokens, the tutor, and `/dashboard` keep working, and it can be restored.
+
+A course added there has a class token nobody has seen. Students get personal tokens from
+the portal. If you need a class token anyway, `npm run add-course -- <course>` issues one.
+A course made with `npm run add-course` appears in the portal once its roster names you as
+`owner`; sign in again afterwards. Without students or homework it shows only Tutor and Manage.
+
 ### Admin API
 
 Under `/api/admin/courses/<course>/`, with `Authorization: Bearer <ADMIN_API_KEY>`:
@@ -433,8 +445,7 @@ feedback for each staff member. It is anonymous unless the student adds their na
 only the text, the date, and the recipient are stored. No page or API returns an
 anonymous comment. Staff see how many there are and a weekly summary, and saving a
 summary deletes the comments it covers. Owners see everyone's summaries, instructors
-only their own. The Tutor page shows what `/dashboard` shows: owners can switch between
-all courses on the server, instructors see only theirs. The weekly job that writes the summaries is not part of the server yet.
+only their own. The Tutor page shows what `/dashboard` shows, for the staff of that course. The weekly job that writes the summaries is not part of the server yet.
 A personal token proves who is asking, a class token does not, so a class token can
 never hand in homework.
 

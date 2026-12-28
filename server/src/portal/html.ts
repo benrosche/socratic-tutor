@@ -44,10 +44,18 @@ p { margin:.4rem 0 .9rem; }
 a { color:var(--accent); }
 .muted { color:var(--muted); font-size:.9rem; }
 .good { color:var(--good); } .warn { color:var(--warn); }
+header { display:flex; align-items:center; justify-content:space-between; gap:.5rem 1rem; margin-bottom:.5rem; }
+header form { display:flex; align-items:center; gap:.7rem; flex:none; }
+summary { cursor:pointer; }
+.courses { position:relative; } .courses summary { font-weight:600; padding:.35rem 0; }
+.courses .list { position:absolute; z-index:2; left:0; top:100%; min-width:16rem; max-width:80vw; padding:.35rem 0; background:var(--bg);
+  border:1px solid var(--line); border-radius:10px; box-shadow:0 6px 20px rgb(0 0 0 / .15); }
+.courses .list a { display:block; padding:.55rem .9rem; text-decoration:none; }
+.courses .list a:hover { background:var(--card); }
+.courses .all:not(:first-child) { border-top:1px solid var(--line); }
 nav { display:flex; flex-wrap:wrap; align-items:center; gap:.3rem 1.1rem; padding-bottom:.8rem; border-bottom:1px solid var(--line); }
 nav a { text-decoration:none; padding:.35rem 0; }
 nav a.on { font-weight:600; color:var(--fg); }
-nav form { display:flex; align-items:center; gap:.7rem; margin-left:auto; }
 .card { display:block; border:1px solid var(--line); border-radius:10px; padding:.85rem 1rem; margin:.7rem 0; }
 a.card { color:inherit; text-decoration:none; }
 a.card:hover { border-color:var(--accent); }
@@ -57,7 +65,9 @@ a.card:hover { border-color:var(--accent); }
 button, .button { display:inline-block; font:inherit; font-size:.95rem; min-height:2.6rem; padding:.45rem 1rem; cursor:pointer;
   border:1px solid var(--accent); border-radius:8px; background:var(--accent); color:var(--on); text-decoration:none; }
 button.quiet, .button.quiet { background:none; color:var(--accent); border-color:var(--line); }
-input[type=file], input[type=datetime-local] { font:inherit; max-width:100%; min-height:2.6rem; padding:.4rem; border:1px solid var(--line);
+input[type=text] { display:block; width:100%; }
+.row details[open] { flex-basis:100%; }
+input[type=file], input[type=datetime-local], input[type=text] { font:inherit; max-width:100%; min-height:2.6rem; padding:.4rem; border:1px solid var(--line);
   border-radius:8px; background:var(--bg); color:var(--fg); }
 textarea { display:block; width:100%; min-height:9rem; font:inherit; padding:.6rem; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); }
 fieldset { border:0; padding:0; margin:0 0 .8rem; } legend { padding:0; }
@@ -84,7 +94,7 @@ progress::-webkit-progress-value { background:var(--accent); } progress::-moz-pr
 footer { border-top:1px solid var(--line); margin-top:3rem; padding-top:.8rem; color:var(--muted); font-size:.76rem; line-height:1.45; }
 `;
 
-/** The only script: a Copy button for the install command. */
+/** The only script: a Copy button for the install command, and closing the course list by clicking elsewhere. */
 export const SCRIPT = `
 document.querySelectorAll('button[data-copy]').forEach(function (button) {
   button.hidden = false;
@@ -92,6 +102,11 @@ document.querySelectorAll('button[data-copy]').forEach(function (button) {
     navigator.clipboard.writeText(document.getElementById(button.dataset.copy).textContent).then(function () {
       button.textContent = 'Copied';
     });
+  });
+});
+document.addEventListener('click', function (event) {
+  document.querySelectorAll('details.courses[open]').forEach(function (list) {
+    if (!list.contains(event.target)) list.open = false;
   });
 });
 `;

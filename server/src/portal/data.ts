@@ -22,6 +22,13 @@ export interface Person {
     section: string;
 }
 
+/** A person's place in one course, with what the course list needs. Roles belong to the course. */
+export interface Membership extends Person {
+    title: string;
+    archived: boolean;
+    opened_at: Date | null;
+}
+
 export interface Assignment {
     id: number;
     course: string;
@@ -95,7 +102,7 @@ const SESSION_DAYS = 14;
  * trusted only until its first sign-in. From then on the account number decides,
  * so whoever later takes over a freed username does not inherit the records.
  */
-export async function claimRosterEntries(login: string, githubId: number): Promise<Person[]> {
+export async function claimRosterEntries(login: string, githubId: number): Promise<Membership[]> {
     await getPool().query(
         `update people p set github_id = $2
          where p.github = $1 and p.github_id is null and p.active
@@ -106,12 +113,73 @@ export async function claimRosterEntries(login: string, githubId: number): Promi
 }
 
 /** The active roster entries of an account, one per course that is still running. */
-export async function peopleForAccount(githubId: number): Promise<Person[]> {
-    return many<Person>(
-        `select ${PERSON} from people p join courses c on c.course = p.course and c.active
-         where p.github_id = $1 and p.active order by p.course`,
+export async function peopleForAccount(githubId: number): Promise<Membership[]> {
+    return many<Membership>(
+        `select ${PERSON}, coalesce(c.title, c.course) as title, c.archived_at is not null as archived, p.opened_at
+         from people p join courses c on c.course = p.course and c.active
+         where p.github_id = $1 and p.active order by title, p.course`,
         [githubId]
     );
+}
+
+// --- COURSES -------------------------------------------------------------------
+
+/** The course to show after signing in: the one opened last, archived ones only if there is no other. */
+export function landingCourse(list: Membership[]): Membership | undefined {
+    const time = (m: Membership): number => m.opened_at?.getTime() ?? 0;
+    return [...list].sort((a, b) => Number(a.archived) - Number(b.archived) || time(b) - time(a))[0];
+}
+
+export async function markOpened(personId: number, now: Date): Promise<void> {
+    await getPool().query('update people set opened_at = $2 where id = $1', [personId, now]);
+}
+
+/** Whether a course has students or homework here. One that only runs the tutor has neither. */
+export async function hasClass(course: string): Promise<boolean> {
+    const [row] = await many<{ yes: boolean }>(
+        `select exists (select 1 from people where course = $1 and role = 'student' and active)
+             or exists (select 1 from assignments where course = $1) as yes`,
+        [course]
+    );
+    return row.yes;
+}
+
+/**
+ * Adds a course, with the actor as its owner. False if the short name is taken: an existing
+ * course is never touched, or this would be a way into one that is not yours.
+ */
+export async function createCourse(actor: Membership, githubId: number, course: string, title: string): Promise<boolean> {
+    return transaction(async (db) => {
+        // Every course needs a class token. Students here get personal ones, so nobody is
+        // shown this one; `npm run add-course` issues another if it is ever needed.
+        const { rowCount } = await db.query(
+            'insert into courses (course, token_hash, title) values ($1, $2, $3) on conflict do nothing',
+            [course, hashToken(randomToken()), title]
+        );
+        if (!rowCount) return false;
+        const { rows: [me] } = await db.query<Person>(
+            `insert into people as p (course, email, github, github_id, name, role)
+             select $1, o.email, o.github, $3, o.name, 'owner' from people o where o.id = $2
+             returning ${PERSON}`,
+            [course, actor.id, githubId]
+        );
+        await audit(db, { course, actor: me, action: 'create_course', detail: { title } });
+        return true;
+    });
+}
+
+export async function renameCourse(owner: Membership, title: string): Promise<void> {
+    await transaction(async (db) => {
+        await db.query('update courses set title = $2 where course = $1', [owner.course, title]);
+        await audit(db, { course: owner.course, actor: owner, action: 'rename_course', detail: { from: owner.title, to: title } });
+    });
+}
+
+export async function setArchived(owner: Membership, archived: boolean): Promise<void> {
+    await transaction(async (db) => {
+        await db.query('update courses set archived_at = case when $2 then now() end where course = $1', [owner.course, archived]);
+        await audit(db, { course: owner.course, actor: owner, action: archived ? 'archive_course' : 'restore_course' });
+    });
 }
 
 export async function createSession(account: Account, now: Date): Promise<string> {

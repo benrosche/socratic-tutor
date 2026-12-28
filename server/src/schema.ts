@@ -97,6 +97,14 @@ create table if not exists people (
 create unique index if not exists people_course_github_id_idx
     on people (course, github_id) where github_id is not null;
 
+-- When the person last opened this course: after signing in they land in the latest.
+alter table people add column if not exists opened_at timestamptz;
+
+-- The course's name in the portal, and whether it is over. Archiving only moves a course
+-- in the portal's lists. Tokens and the tutor look at active, never at archived_at.
+alter table courses add column if not exists title text;
+alter table courses add column if not exists archived_at timestamptz;
+
 -- One personal tutor token per person. Creating a new one replaces the old one.
 create table if not exists personal_tokens (
     person_id    bigint      primary key references people (id),

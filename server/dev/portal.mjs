@@ -127,7 +127,7 @@ if ((await getPool().query('select 1 from feedback_summaries')).rowCount === 0) 
     }
 }
 
-// Invented tutor questions, in this course and in a second one that only the owner can see.
+// Invented tutor questions, in this course and in a finished second one, where only the tutor was used.
 const OTHER = 'practice-networks';
 if (!(await getPool().query('select 1 from events where course = $1', [OTHER])).rowCount) {
     await upsertCourse(OTHER, 'practice-networks-token');
@@ -144,6 +144,12 @@ if (!(await getPool().query('select 1 from events where course = $1', [OTHER])).
             [course, student, task, level, question, new Date(now - hours * 3_600_000)]);
     }
 }
+
+for (const [course, title] of [[COURSE, 'Practice Statistics, Spring 2027'], [OTHER, 'Practice Networks, Fall 2026']]) {
+    await getPool().query('update courses set title = $2, archived_at = case when $3 then now() end where course = $1 and title is null', [course, title, course === OTHER]);
+}
+await getPool().query(`insert into people (course, email, github, github_id, name, role)
+    select $2, email, github, github_id, name, role from people where course = $1 and role = 'owner' on conflict do nothing`, [COURSE, OTHER]);
 
 // --- the stand-in for GitHub -----------------------------------------------------
 

@@ -910,21 +910,15 @@ describe('the Tutor page', () => {
     const ask = async (course: string, student: string, question: string) =>
         getPool().query(`insert into events (course, student, task_id, level, question, found) values ($1, $2, '01_lab-1', 1, $3, true)`, [course, student, question]);
 
-    it('shows the owner every course, an instructor only their own, and a student nothing', async () => {
+    it('shows staff this course only, and a student nothing', async () => {
         await ask(COURSE, 'ada-demo', 'STATS <b>question</b>');
         await ask(SNA, 'sna-kid', 'SNA question');
         const url = `${C}/staff/tutor`;
-
-        const olu = await signIn('olu-demo');
-        assert.match(await olu.text(url), /Demo, Ada[\s\S]*STATS &lt;b&gt;question/);
-        assert.doesNotMatch(await olu.text(url), /SNA question/);
-        assert.match(await olu.text(`${url}?show=${SNA}`), /SNA question/);
-        assert.equal((await olu.get(`${url}?show=nothing`)).status, 404);
-
-        const ina = await signIn('ina-demo');
-        assert.match(await ina.text(url), /STATS/);
-        assert.doesNotMatch(await ina.text(url), new RegExp(SNA));
-        assert.equal((await ina.get(`${url}?show=${SNA}`)).status, 404);
+        for (const login of ['olu-demo', 'ina-demo']) {
+            const b = await signIn(login);
+            assert.match(await b.text(url), /Demo, Ada[\s\S]*STATS &lt;b&gt;question/);
+            assert.doesNotMatch(await b.text(`${url}?show=${SNA}`), /SNA question/);
+        }
         assert.equal((await (await signIn('ada-demo')).get(url)).status, 404);
     });
     it('counts questions about homework, also when no solution is loaded', async () => {
@@ -933,6 +927,119 @@ describe('the Tutor page', () => {
         const page = await (await signIn('ina-demo')).text(`${C}/staff/tutor`);
         assert.match(page, /help with homework/);
         assert.doesNotMatch(page, /No solution loaded/);
+    });
+});
+
+describe('courses', () => {
+    const S = `/portal/c/${SNA}`;
+    const own = async () => saveRoster(SNA, [{ email: null, github: 'olu-demo', name: 'Olu Owner', section: '', role: 'owner' }], false);
+    const landing = async (b: Browser) => (await b.get('/portal')).headers.get('location');
+
+    it('show one name to those in one course, and a list to the owner', async () => {
+        await own();
+        const top = async (login: string) => (await (await signIn(login)).text(`${C}/feedback`)).match(/<header>[\s\S]*<\/header>/)![0];
+        assert.match(await top('olu-demo'), new RegExp(`<details[\\s\\S]*${SNA}[\\s\\S]*Your courses`));
+        for (const login of ['ina-demo', 'ada-demo']) {
+            assert.match(await top(login), new RegExp(COURSE));
+            assert.doesNotMatch(await top(login), new RegExp(`<details|${SNA}|Your courses`));
+        }
+    });
+
+    it('cannot be opened by changing the address, not even by the owner of another one', async () => {
+        // sna-test has a tutor and students, but none of these three is on its list.
+        for (const login of ['ada-demo', 'ina-demo', 'olu-demo']) {
+            const b = await signIn(login);
+            for (const page of ['', '/homework', '/feedback', '/setup', '/staff', '/staff/tutor', '/staff/manage', '/staff/people', '/staff/exercises']) {
+                assert.equal((await b.get(S + page)).status, 404, `${login} ${page}`);
+            }
+            assert.equal((await b.post(`${S}/setup`)).status, 404);
+            for (const action of ['archive', 'restore', 'rename']) {
+                assert.equal((await b.post(`/portal/courses/${SNA}/${action}`, { name: 'Mine' })).status, 404, `${login} ${action}`);
+            }
+        }
+        const { rows } = await getPool().query('select title, archived_at from courses where course = $1', [SNA]);
+        assert.deepEqual(rows, [{ title: null, archived_at: null }]);
+    });
+
+    it('give a role only where it was given', async () => {
+        // Ina teaches one course and is a student in the other.
+        await saveRoster(SNA, [{ email: null, github: 'ina-demo', name: 'Ina', section: '', role: 'student' }], false);
+        const ina = await signIn('ina-demo');
+        assert.equal((await ina.get(`${C}/staff`)).status, 200);
+        assert.equal((await ina.get(`${S}/homework`)).status, 200);
+        for (const page of ['/staff', '/staff/tutor', '/staff/manage', '/staff/people']) assert.equal((await ina.get(S + page)).status, 404, page);
+        assert.doesNotMatch(await ina.text(`${S}/homework`), /Manage</);
+        assert.match(await ina.text('/portal/courses'), new RegExp(`${SNA}<[\\s\\S]*>student<[\\s\\S]*${COURSE}<[\\s\\S]*>instructor<`));
+        assert.doesNotMatch(await ina.text('/portal/courses'), /Archive|Rename|Add a course/);
+        assert.equal((await ina.post(`/portal/courses/${COURSE}/archive`)).status, 404);
+        assert.equal((await ina.post('/portal/courses', { name: 'New', id: 'new-course' })).status, 404);
+    });
+
+    it('open where the person was last, on any device', async () => {
+        await own();
+        const olu = await signIn('olu-demo');
+        await olu.get(`${C}/staff`);
+        clock = new Date(clock.getTime() + 60_000);
+        await olu.get(`${S}/staff/tutor`);
+        assert.equal(await landing(await signIn('olu-demo')), S);
+        clock = new Date(clock.getTime() + 60_000);
+        await olu.get(`${C}/staff`);
+        assert.equal(await landing(await signIn('olu-demo')), C);
+    });
+
+    it('show only the pages they use', async () => {
+        await getPool().query('delete from people where course = $1', [SNA]);
+        await own();
+        const olu = await signIn('olu-demo');
+        assert.equal((await olu.get(S)).headers.get('location'), `${S}/staff/tutor`);
+        const menu = (await olu.text(`${S}/staff/tutor`)).match(/<nav>[\s\S]*<\/nav>/)![0];
+        assert.match(menu, /Tutor<[\s\S]*Manage</);
+        assert.doesNotMatch(menu, /Home<|Feedback</);
+    });
+
+    it('can be archived and restored, while the tutor and the old dashboard keep working', async () => {
+        await own();
+        process.env.DASHBOARD_PASSWORD = 'dashboard-secret';
+        const olu = await signIn('olu-demo');
+        await olu.get(`${S}/staff/tutor`);
+        assert.equal((await olu.post(`/portal/courses/${SNA}/archive`)).status, 303);
+
+        assert.equal(await landing(olu), C);
+        assert.doesNotMatch((await olu.text(`${C}/staff`)).match(/<header>[\s\S]*<\/header>/)![0], new RegExp(SNA));
+        assert.match(await olu.text('/portal/courses'), new RegExp(`Archived[\\s\\S]*${SNA}[\\s\\S]*Restore`));
+        assert.equal((await olu.get(`${S}/staff/tutor`)).status, 200);
+
+        const check = await tool(SNA_TOKEN, 'check_connection', {}, 'sna-kid');
+        assert.equal(check.status, 200);
+        assert.equal(check.payload.course, SNA);
+        const dashboard = await fetch(`${base}/dashboard?course=${SNA}`, { headers: { Authorization: `Basic ${Buffer.from('x:dashboard-secret').toString('base64')}` } });
+        assert.equal(dashboard.status, 200);
+        assert.match(await dashboard.text(), new RegExp(SNA));
+
+        await olu.post(`/portal/courses/${SNA}/restore`);
+        assert.doesNotMatch(await olu.text('/portal/courses'), /<h2>Archived/);
+    });
+
+    it('can be added and renamed by an owner, but never taken over', async () => {
+        const olu = await signIn('olu-demo');
+        const before = (await getPool().query('select token_hash from courses where course = $1', [SNA])).rows;
+        const taken = await olu.post('/portal/courses', { name: 'Mine now', id: SNA });
+        assert.equal(taken.status, 400);
+        assert.match(await taken.text(), /already taken/);
+        assert.equal((await olu.get(`${S}/staff/tutor`)).status, 404);
+        assert.deepEqual((await getPool().query('select token_hash from courses where course = $1', [SNA])).rows, before);
+        for (const id of ['', 'ab', 'with space', '../up', 'a--b', 'x'.repeat(41)]) {
+            assert.equal((await olu.post('/portal/courses', { name: 'New', id })).status, 400, id);
+        }
+
+        const made = await olu.post('/portal/courses', { name: 'Networks <2027>', id: 'Net-2027' });
+        assert.equal(made.headers.get('location'), '/portal/c/net-2027/staff/manage');
+        assert.match(await olu.text('/portal/c/net-2027/staff/manage'), /Networks &lt;2027&gt;/);
+        assert.equal((await (await signIn('ina-demo')).get('/portal/c/net-2027')).status, 404);
+        await olu.post('/portal/courses/net-2027/rename', { name: 'Better name' });
+        assert.match(await olu.text('/portal/courses'), /Better name/);
+        const { rows } = await getPool().query("select action from audit_log where course = 'net-2027' order by id");
+        assert.deepEqual(rows.map((r) => r.action), ['create_course', 'rename_course']);
     });
 });
 

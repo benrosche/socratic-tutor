@@ -9,9 +9,9 @@ inspired by [Keep a Changelog](http://keepachangelog.com/).
 
 - **Course portal** at `/portal` (`server/src/portal/`): GitHub sign-in limited to a
   roster, homework upload with receipts and deadlines, personal tutor tokens with a
-  finished install command, anonymous feedback that staff read as summaries, a staff page with an exercise editor, the tutor dashboard, and an admin API with its
+  finished install command, anonymous feedback that staff read as summaries, a staff page with an exercise editor, the tutor dashboard, several courses with a role in each, and an admin API with its
   own key. Off unless configured. Existing class tokens, tools, and the dashboard are
-  unchanged. The schema change only adds tables and a `kind` column on `tasks`.
+  unchanged. The schema change only adds tables, a `kind` column on `tasks`, and `title` and `archived_at` on `courses`.
 
 - **Homework solutions stay on the server.** `get_task_context` refuses tasks of kind
   `homework`, which the loader sets for notebooks named `*_homework`.
