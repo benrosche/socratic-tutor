@@ -52,6 +52,7 @@ summary { cursor:pointer; }
 .edit summary { position:absolute; top:.85rem; right:1rem; list-style:none; padding:.3rem .9rem; font-size:.95rem;
   border:1px solid var(--line); border-radius:8px; color:var(--accent); }
 .edit summary::-webkit-details-marker { display:none; }
+.edit input[type=text] { flex:1 1 16rem; max-width:24rem; }
 .edit[open] { margin:.8rem -5rem 0 0; padding-top:.3rem; border-top:1px solid var(--line); }
 nav { display:flex; flex-wrap:wrap; align-items:center; gap:.3rem 1.1rem; padding-bottom:.8rem; border-bottom:1px solid var(--line); }
 nav a { text-decoration:none; padding:.35rem 0; }

@@ -186,9 +186,8 @@ export function portalRouter(config: PortalConfig): Router {
             <div class="muted"><span>${m.role}</span>${m.role === 'owner' && ` · ${m.course}`}</div>
             ${m.role === 'owner' && html`<details class="edit"><summary aria-label="Edit ${m.title}">Edit</summary>
                 <form class="row" method="post" action="/portal/courses/${m.course}/rename">
-                    <input type="text" name="name" value="${m.title}" maxlength="80" required aria-label="Name"><button>Save name</button></form>
-                <form method="post" action="/portal/courses/${m.course}/${m.archived ? 'restore' : 'archive'}">
-                    <button class="quiet">${m.archived ? 'Restore' : 'Archive'} course</button></form></details>`}</div>`;
+                    <input type="text" name="name" value="${m.title}" maxlength="80" required aria-label="Name"><button>Save name</button>
+                    <button class="quiet" formnovalidate formaction="/portal/courses/${m.course}/${m.archived ? 'restore' : 'archive'}">${m.archived ? 'Restore' : 'Archive'} course</button></form></details>`}</div>`;
         const archived = mine.filter((m) => m.archived);
         const current = mine.filter((m) => !m.archived);
         const owns = mine.some((m) => m.role === 'owner');
