@@ -504,9 +504,9 @@ describe('the feedback job', () => {
         assert.equal(sent.length, 2);
         const [olu] = to('olu@example.test');
         const [ina] = to('ina@example.test');
-        assert.match(olu.text, /FOR YOU: 2 anonymous comments\n\nSUMMARY of 2\n\nSuggested action:\n- Slow down\.[\s\S]*FOR INA STRUCTOR: 1 anonymous comment\n/);
+        assert.match(olu.text, /^Good morning Olu,\n\n[\s\S]*There were 2 anonymous comments for you\.\n\nSUMMARY of 2\n\nSuggested action:\n- Slow down\.\n\nThere was 1 anonymous comment for Ina\. In this summary, "you" means Ina\.\n\nSUMMARY of 1/);
         assert.match(olu.text, /https:\/\/portal\.test\/portal\/c\/stats-test\/feedback/);
-        assert.match(ina.text, /FOR YOU: 1 anonymous comment\n\nSUMMARY of 1/);
+        assert.match(ina.text, /^Good morning Ina,\n\n[\s\S]*There was 1 anonymous comment for you\.\n\nSUMMARY of 1/);
         assert.doesNotMatch(ina.text, /OLU|SUMMARY of 2/i);
         assert.doesNotMatch(JSON.stringify(sent), /ORIGINAL/);
         assert.match(await page('olu-demo'), /Summary of 2027-02-01 · 2 anonymous comments[\s\S]*Slow down/);
@@ -538,7 +538,7 @@ describe('the feedback job', () => {
         at('2027-02-08 07:00');
         await settle();
         assert.equal(asked.length, 0);
-        assert.match(to('ina@example.test')[0].text, /1 signed comment, shown as written in the portal/);
+        assert.match(to('ina@example.test')[0].text, /There was 1 signed comment for you, which you can read in the portal/);
         assert.doesNotMatch(JSON.stringify(sent), /SIGNED-WORDS|Demo/);
         assert.equal(await left(), 1);
     });
@@ -566,7 +566,7 @@ describe('the feedback job', () => {
         assert.equal(sent.length, 0);
         at('2027-02-02 07:30');
         await settle();
-        assert.match(to('ina@example.test')[0].text, /1 anonymous comment\n\nClaude could not summarize these comments\. They are kept/);
+        assert.match(to('ina@example.test')[0].text, /There was 1 anonymous comment for you\.\n\nI could not summarize it this time, so I will try again next Monday/);
         assert.match(to('olu@example.test')[0].text, /SUMMARY of 1/);
         assert.equal(await left(), 1);
         claude.summarize = works;

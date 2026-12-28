@@ -81,7 +81,7 @@ export function createFeedbackJob(options: {
     now?: () => Date;
 }): FeedbackJob {
     const { reader, send, origin, now = () => new Date() } = options;
-    const name = (p: Person) => p.name || p.github || 'Unnamed';
+    const firstName = (p: Person) => p.name.trim().split(/\s+/)[0] || p.github || 'there';
     const link = (course: string) => (origin ? `${origin}/portal/c/${course}/feedback` : 'the Feedback page of the portal');
 
     /** What failed, and when to try it again. Forgotten on restart, which only means an earlier try. */
@@ -115,9 +115,9 @@ export function createFeedbackJob(options: {
             about,
             email: send && {
                 subject: 'Urgent feedback in the course portal',
-                body: `A comment for ${to} may need attention today. In Claude's words:\n\n${about}\n\n${c.signed
+                body: `Hello,\n\nA comment for ${to} may need attention today. In Claude's words:\n\n${about}\n\n${c.signed
                     ? 'The student gave their name. You can read the comment here:'
-                    : 'It was written anonymously, so the original is not shown and the portal does not know who wrote it.\n'}\n${link(c.course)}\n`,
+                    : 'It was written anonymously, so the original is not shown and the portal does not know who wrote it.\n'}\n${link(c.course)}\n\nClaude\n`,
             },
         }, at, toLocalInput(at).slice(0, 10));
         waiting.delete(key);
@@ -151,20 +151,36 @@ export function createFeedbackJob(options: {
         }
     }
 
-    const count = (n: number, kind: string) => `${n} ${kind} ${n === 1 ? 'comment' : 'comments'}`;
-
+    /** The Monday email. Summaries address the person the comments are for as "you". */
     function compose(title: string, reader: Person, parts: WeekPart[]): Email | null {
-        const some = (x: WeekPart) => x.comments + x.missed + x.signed > 0;
-        if (!parts.some(some)) return null;
-        const section = (x: WeekPart): string => [
-            `FOR ${(x.recipient.id === reader.id ? 'you' : name(x.recipient)).toUpperCase()}: ${count(x.comments + x.missed, 'anonymous')}`,
-            x.summary,
-            x.missed > 0 && 'Claude could not summarize these comments. They are kept for next Monday.',
-            x.signed > 0 && `${count(x.signed, 'signed')}, shown as written in the portal.`,
-        ].filter(Boolean).join('\n\n');
+        if (!parts.some((x) => x.comments + x.missed + x.signed > 0)) return null;
+        const section = (x: WeekPart): string => {
+            const own = x.recipient.id === reader.id;
+            const who = own ? 'you' : firstName(x.recipient);
+            const n = x.comments + x.missed;
+            const were = (k: number, kind: string) => `${k === 1 ? 'was' : 'were'} ${k} ${kind} ${k === 1 ? 'comment' : 'comments'}`;
+            if (n + x.signed === 0) return `There were no comments for ${who}.`;
+            return [
+                n > 0 && `There ${were(n, 'anonymous')} for ${who}.${x.summary && !own ? ` In this summary, "you" means ${who}.` : ''}`,
+                x.summary,
+                x.missed > 0 && `I could not summarize ${n === 1 ? 'it' : 'them'} this time, so I will try again next Monday.`,
+                x.signed > 0 && `There ${n > 0 ? 'also ' : ''}${were(x.signed, 'signed')} for ${who}, which you can read in the portal.`,
+            ].filter(Boolean).join('\n\n');
+        };
+        // Late only if something went wrong at 7:00 AM.
+        const greeting = Number(toLocalInput(now()).slice(11, 13)) < 12 ? 'Good morning' : 'Hello';
+        // The reader's own comments first.
+        const ordered = [...parts].sort((a, b) => Number(b.recipient.id === reader.id) - Number(a.recipient.id === reader.id));
         return {
-            subject: `Student feedback: ${title}`,
-            body: `${parts.map(section).join('\n\n\n')}\n\n\nWritten by Claude. The anonymous originals behind a summary are deleted.\n${link(reader.course)}\n`,
+            subject: `Your weekly student feedback: ${title}`,
+            body: [
+                `${greeting} ${firstName(reader)},`,
+                `Here is your weekly summary of the student feedback in ${title}.`,
+                ...ordered.map(section),
+                `You can find all summaries in the course portal:\n${link(reader.course)}`,
+                'Have a good week!\nClaude',
+                parts.some((x) => x.summary) && 'PS: I am an AI model and wrote this from the anonymous comments. The originals have been deleted.',
+            ].filter(Boolean).join('\n\n') + '\n',
         };
     }
 
