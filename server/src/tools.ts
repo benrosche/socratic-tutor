@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { homeworkTaskIds } from './portal/data.js';
 import {
     countPriorAsks,
     countRecentRequests,
@@ -151,6 +152,21 @@ export function buildServer(ctx: RequestContext): McpServer {
 
             const task = await getTask(ctx.course, taskId);
 
+            // Homework is known either from its solution or from the portal's exercise list.
+            if (task ? task.kind === 'homework' : (await homeworkTaskIds(ctx.course)).includes(taskId)) {
+                const asks = await countPriorAsks(ctx.course, ctx.student, taskId);
+                await logEvent({ course: ctx.course, student: ctx.student, taskId, level: asks + 1, question: q, found: true });
+                return textResult(
+                    {
+                        error: 'homework_task',
+                        task_id: taskId,
+                        message:
+                            'This is a homework exercise, so its solution is not available here. Help the student from their own code alone. They hand in the homework in the course portal.',
+                    },
+                    true
+                );
+            }
+
             if (!task) {
                 await logEvent({ course: ctx.course, student: ctx.student, taskId, level: 0, question: q, found: false });
                 const nearby = await suggestTasks(ctx.course, taskId);
@@ -161,18 +177,6 @@ export function buildServer(ctx: RequestContext): McpServer {
                         message:
                             'No reference solution is loaded for that task ID. Ask the student to check the `#| task:` marker in their notebook.',
                         known_tasks_in_notebook: nearby,
-                    },
-                    true
-                );
-            }
-
-            if (task.kind === 'homework') {
-                return textResult(
-                    {
-                        error: 'homework_task',
-                        task_id: taskId,
-                        message:
-                            'This is a homework exercise, so its solution is not available here. Help the student from their own code alone. They hand in the homework in the course portal.',
                     },
                     true
                 );

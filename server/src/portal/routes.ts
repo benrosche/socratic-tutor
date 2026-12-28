@@ -2,6 +2,8 @@
 import crypto from 'node:crypto';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
+import { tutorActivity } from '../dashboard.js';
+import { listCourses } from '../db.js';
 import { normalizeStudent } from '../usernames.js';
 import type { PortalConfig } from './config.js';
 import {
@@ -200,8 +202,8 @@ export function portalRouter(config: PortalConfig): Router {
             html`<a class="${active === key ? 'on' : ''}" href="${home(me)}${path}">${label}</a>`;
         const nav = html`<nav>
             ${isStaff(me)
-                ? [link('staff', '/staff', 'Home'), link('feedback', '/feedback', 'Feedback'), link('manage', '/staff/manage', 'Manage')]
-                : [link('homework', '/homework', 'Homework'), link('setup', '/setup', 'Tutor setup'), link('feedback', '/feedback', 'Feedback')]}
+                ? [link('staff', '/staff', 'Home'), link('tutor', '/staff/tutor', 'Tutor'), link('feedback', '/feedback', 'Feedback'), link('manage', '/staff/manage', 'Manage')]
+                : [link('homework', '/homework', 'Homework'), link('feedback', '/feedback', 'Feedback'), link('setup', '/setup', 'Tutor setup')]}
             <form method="post" action="/portal/logout"><span class="muted">${me.github}</span><button class="quiet">Sign out</button></form></nav>`;
         res.status(opts.status ?? 200).type('html').send(page({ title, nav, body }));
     };
@@ -574,6 +576,47 @@ install_tutor(
                 <td>${p.last_used_at ? formatTime(p.last_used_at) : p.has_token ? 'not yet' : 'no token'}</td>
                 <td>${p.has_token && html`<form method="post" action="${home(me)}/staff/people/${p.id}/revoke"><button class="quiet">Revoke token</button></form>`}</td></tr>`)}
             </table></div>`);
+    });
+
+    /** What students ask the tutor: the /dashboard numbers. Owners see every course on this server, instructors only this one. */
+    course.get('/staff/tutor', staff, async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const courses = me.role === 'owner' ? (await listCourses()).map((c) => c.course) : [me.course];
+        const shown = req.query.show === undefined ? me.course : courses.find((c) => c === req.query.show);
+        if (!shown) {
+            notFound(res);
+            return;
+        }
+        const t = await tutorActivity(shown, (d) => toLocalInput(d).slice(0, 10));
+        const names = new Map((await roster(shown)).map((p) => [p.github, displayName(p)]));
+        const who = (github: string): string => names.get(github) ?? github;
+
+        const bars = (rows: { label: string; value: number; max: number; note?: string }[]): Html => html`<table class="bars">${rows.map((r) => html`<tr>
+            <td>${r.label}</td><td><progress max="${r.max}" value="${r.value}"></progress></td><td>${r.note ?? r.value}</td></tr>`)}</table>`;
+        const part = (title: string, text: string, body: Html): Html => html`<h2>${title}</h2><p class="muted">${text}</p>${body}`;
+        const named = (id: string, title: string | null): string => (title ? `${title} (${id})` : id);
+
+        send(res, 'tutor', 'Tutor', html`<h1>What students ask the tutor</h1>
+            ${courses.length > 1 && html`<p class="row">Course: ${courses.map((c) =>
+                html`<a class="button ${c === shown ? '' : 'quiet'}" href="?show=${encodeURIComponent(c)}">${c}</a>`)}</p>`}
+            ${t.events.length === 0 ? html`<p class="muted">No questions in ${shown} yet.</p>` : html`
+            <p>${t.events.length} questions from ${t.students.size} students about ${t.perTask.size} exercises.</p>
+            ${part('Most questions', 'Exercises that students ask about most.',
+                bars(t.topTasks.map(([id, v]) => ({ label: named(id, v.title), value: v.n, max: t.maxTask }))))}
+            ${t.stuck.length > 0 && part('Where students get stuck', 'Share of the students asking about an exercise who asked three times or more.',
+                bars(t.stuck.map((s) => ({ label: named(s.id, t.perTask.get(s.id)?.title ?? null), value: s.pct, max: 100, note: `${s.pct}% (${s.deep} of ${s.all})` }))))}
+            ${part('Who asks', 'For support, never for grading.',
+                bars(t.topStudents.map(([s, n]) => ({ label: who(s), value: n, max: t.maxStudent }))))}
+            ${part('When', 'Questions per day, the last 21 days with any.',
+                bars(t.days.map(([d, n]) => ({ label: d, value: n, max: t.maxDay }))))}
+            ${t.missingRows.length > 0 && part('No solution loaded', 'Students asked about these, but the tutor has no solution for them.',
+                html`<table>${t.missingRows.map(([id, n]) => html`<tr><td>${id}</td><td>${n}</td></tr>`)}</table>`)}
+            ${part('Questions', t.events.length > 100 ? `The 100 most recent of ${t.events.length}.` : 'Most recent first.',
+                html`${t.events.slice(0, 100).map((e) => html`<div class="card"><div class="muted">${formatTime(e.ts)} · ${who(e.student)} · ${e.task_id}</div>
+                    <div class="said">${e.question ?? '(no text)'}</div></div>`)}`)}`}
+            ${t.silent.length > 0 && t.events.length > 0 && html`<h2>Never asked about</h2>
+                <p class="muted">${t.silent.length} of ${t.allTasks.length} exercises. Either everyone managed, or nobody tried.</p>
+                <p>${t.silent.map((s) => s.task_id).join(', ')}</p>`}`);
     });
 
     // --- exercises: registered before /staff/:person/:slug ---

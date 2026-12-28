@@ -127,6 +127,24 @@ if ((await getPool().query('select 1 from feedback_summaries')).rowCount === 0) 
     }
 }
 
+// Invented tutor questions, in this course and in a second one that only the owner can see.
+const OTHER = 'practice-networks';
+if (!(await getPool().query('select 1 from events where course = $1', [OTHER])).rowCount) {
+    await upsertCourse(OTHER, 'practice-networks-token');
+    for (const [task, title] of [['01_networks_lab-1', 'Draw a network'], ['01_networks_lab-2', 'Count the ties']]) {
+        await upsertTask({ course: OTHER, taskId: task, notebook: '01_networks_lab', title, solution: '1' });
+    }
+    const asked = [
+        [COURSE, 'demo-ada', '01_practice_lab-1', 1, 'What does the colon in 1:10 do?', 50], [COURSE, 'demo-bo', '01_practice_lab-1', 1, 'I get "object not found"', 30],
+        [COURSE, 'demo-bo', '01_practice_lab-1', 2, 'Still the same error', 29], [COURSE, 'demo-bo', '01_practice_lab-1', 3, 'Is it because of the capital letter?', 28],
+        [COURSE, 'demo-dee', '02_practice_homework-2', 1, 'Why is mtcars[mpg] wrong?', 5], [OTHER, 'net-student', '01_networks_lab-1', 1, 'How do I color the nodes?', 20],
+    ];
+    for (const [course, student, task, level, question, hours] of asked) {
+        await getPool().query('insert into events (course, student, task_id, level, question, found, ts) values ($1, $2, $3, $4, $5, true, $6)',
+            [course, student, task, level, question, new Date(now - hours * 3_600_000)]);
+    }
+}
+
 // --- the stand-in for GitHub -----------------------------------------------------
 
 const EXTRA = 'someone-not-on-the-list';

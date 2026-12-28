@@ -579,8 +579,9 @@ describe('handing in', () => {
     });
     it('gives students and staff their own menu, and instructors no way to People', async () => {
         const menu = async (login: string) => (await (await signIn(login)).text(`${C}/feedback`)).match(/<nav>[\s\S]*<\/nav>/)![0];
-        assert.doesNotMatch(await menu('ada-demo'), /Home<|Manage/);
-        assert.match(await menu('olu-demo'), /Home<[\s\S]*Feedback<[\s\S]*Manage</);
+        assert.match(await menu('ada-demo'), /Homework<[\s\S]*Feedback<[\s\S]*Tutor setup</);
+        assert.doesNotMatch(await menu('ada-demo'), /Home<|Tutor<|Manage/);
+        assert.match(await menu('olu-demo'), /Home<[\s\S]*Tutor<[\s\S]*Feedback<[\s\S]*Manage</);
         assert.doesNotMatch(await menu('olu-demo'), /Tutor setup/);
         assert.match(await (await signIn('olu-demo')).text(`${C}/staff/manage`), /staff\/people/);
         assert.doesNotMatch(await (await signIn('ina-demo')).text(`${C}/staff/manage`), /staff\/people/);
@@ -899,6 +900,36 @@ describe('personal tutor tokens', () => {
         process.env.DASHBOARD_PASSWORD = 'dashboard-secret';
         assert.equal((await fetch(`${base}/dashboard`, { headers: { Authorization: `Basic ${Buffer.from(`x:${token}`).toString('base64')}` } })).status, 401);
         assert.equal((await fetch(`${base}/dashboard`, { headers: { Authorization: `Basic ${Buffer.from('x:dashboard-secret').toString('base64')}` } })).status, 200);
+    });
+});
+
+describe('the Tutor page', () => {
+    const ask = async (course: string, student: string, question: string) =>
+        getPool().query(`insert into events (course, student, task_id, level, question, found) values ($1, $2, '01_lab-1', 1, $3, true)`, [course, student, question]);
+
+    it('shows the owner every course, an instructor only their own, and a student nothing', async () => {
+        await ask(COURSE, 'ada-demo', 'STATS <b>question</b>');
+        await ask(SNA, 'sna-kid', 'SNA question');
+        const url = `${C}/staff/tutor`;
+
+        const olu = await signIn('olu-demo');
+        assert.match(await olu.text(url), /Demo, Ada[\s\S]*STATS &lt;b&gt;question/);
+        assert.doesNotMatch(await olu.text(url), /SNA question/);
+        assert.match(await olu.text(`${url}?show=${SNA}`), /SNA question/);
+        assert.equal((await olu.get(`${url}?show=nothing`)).status, 404);
+
+        const ina = await signIn('ina-demo');
+        assert.match(await ina.text(url), /STATS/);
+        assert.doesNotMatch(await ina.text(url), new RegExp(SNA));
+        assert.equal((await ina.get(`${url}?show=${SNA}`)).status, 404);
+        assert.equal((await (await signIn('ada-demo')).get(url)).status, 404);
+    });
+    it('counts questions about homework, also when no solution is loaded', async () => {
+        const refused = await tool(CLASS_TOKEN, 'get_task_context', { task_id: `${SLUG}-1`, question: 'help with homework' }, 'ada-demo');
+        assert.equal(refused.payload.error, 'homework_task');
+        const page = await (await signIn('ina-demo')).text(`${C}/staff/tutor`);
+        assert.match(page, /help with homework/);
+        assert.doesNotMatch(page, /No solution loaded/);
     });
 });
 

@@ -95,42 +95,20 @@ interface EventRow {
     title: string | null;
 }
 
-export async function renderDashboard(req: Request, res: Response): Promise<void> {
-    const courses = await listCourses();
-    const wanted = typeof req.query.course === 'string' ? req.query.course : '';
-    const course = courses.some((c) => c.course === wanted) ? wanted : '';
-
-    const params: unknown[] = [];
-    let where = '';
-    if (course) {
-        params.push(course);
-        where = 'where e.course = $1';
-    }
-
+/**
+ * The numbers behind the page, for one course or all ('' ). Shared with the portal's
+ * Tutor page, which draws them in its own style. `dayOf` says which day a time is.
+ */
+export async function tutorActivity(course: string, dayOf: (d: Date) => string) {
+    const params: unknown[] = course ? [course] : [];
     const { rows: events } = await getPool().query<EventRow>(
         `select e.course, e.student, e.task_id, e.level, e.question, e.found, e.ts, t.title
          from events e
          left join tasks t on t.course = e.course and t.task_id = e.task_id
-         ${where}
+         ${course ? 'where e.course = $1' : ''}
          order by e.ts desc`,
         params
     );
-
-    const label = course || 'all courses';
-    const nav = [
-        `<a class="pill ${course ? '' : 'on'}" href="/dashboard">all courses</a>`,
-        ...courses.map(
-            (c) => `<a class="pill ${course === c.course ? 'on' : ''}" href="/dashboard?course=${encodeURIComponent(c.course)}">${esc(c.course)}</a>`
-        ),
-    ].join('');
-
-    if (events.length === 0) {
-        res.status(200).type('html').send(page(label, nav, `
-          <p class="empty">No tutor requests recorded yet for ${esc(label)}.
-          Once students start asking, this fills in.</p>`,
-            courses.reduce((n, c) => n + c.tasks, 0)));
-        return;
-    }
 
     const students = new Set(events.map((e) => e.student));
     const found = events.filter((e) => e.found);
@@ -170,7 +148,7 @@ export async function renderDashboard(req: Request, res: Response): Promise<void
     // --- by day ----------------------------------------------------------
     const perDay = new Map<string, number>();
     for (const e of events) {
-        const d = e.ts.toISOString().slice(0, 10);
+        const d = dayOf(e.ts);
         perDay.set(d, (perDay.get(d) ?? 0) + 1);
     }
     const days = [...perDay.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-21);
@@ -191,6 +169,33 @@ export async function renderDashboard(req: Request, res: Response): Promise<void
         params
     );
     const silent = allTasks.filter((t) => !perTask.has(t.task_id));
+
+    return { events, found, students, perTask, topTasks, maxTask, stuck, topStudents, maxStudent, days, maxDay, missingRows, allTasks, silent };
+}
+
+export async function renderDashboard(req: Request, res: Response): Promise<void> {
+    const courses = await listCourses();
+    const wanted = typeof req.query.course === 'string' ? req.query.course : '';
+    const course = courses.some((c) => c.course === wanted) ? wanted : '';
+
+    const { events, found, students, perTask, topTasks, maxTask, stuck, topStudents, maxStudent, days, maxDay, missingRows, allTasks, silent } =
+        await tutorActivity(course, (d) => d.toISOString().slice(0, 10));
+
+    const label = course || 'all courses';
+    const nav = [
+        `<a class="pill ${course ? '' : 'on'}" href="/dashboard">all courses</a>`,
+        ...courses.map(
+            (c) => `<a class="pill ${course === c.course ? 'on' : ''}" href="/dashboard?course=${encodeURIComponent(c.course)}">${esc(c.course)}</a>`
+        ),
+    ].join('');
+
+    if (events.length === 0) {
+        res.status(200).type('html').send(page(label, nav, `
+          <p class="empty">No tutor requests recorded yet for ${esc(label)}.
+          Once students start asking, this fills in.</p>`,
+            courses.reduce((n, c) => n + c.tasks, 0)));
+        return;
+    }
 
     const fmt = (d: Date) =>
         d.toISOString().slice(0, 16).replace('T', ' ');

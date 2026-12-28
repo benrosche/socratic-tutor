@@ -380,7 +380,7 @@ The practice sign-in lives in `server/dev/`, which is not part of the deployed i
 | Variable | Value |
 |---|---|
 | `PORTAL_URL` | The one address students use, e.g. `https://courses.example.com` |
-| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From a GitHub OAuth app whose callback URL is `<PORTAL_URL>/portal` |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From a GitHub OAuth app whose callback URL is exactly `<PORTAL_URL>/portal/callback` |
 | `UPLOAD_DIR` | A folder on a mounted **volume**, e.g. `/data/uploads`. Anywhere else, the next deploy deletes the students' files |
 | `ADMIN_API_KEY` | Optional, at least 32 random characters. Enables the admin API |
 
@@ -433,7 +433,8 @@ feedback for each staff member. It is anonymous unless the student adds their na
 only the text, the date, and the recipient are stored. No page or API returns an
 anonymous comment. Staff see how many there are and a weekly summary, and saving a
 summary deletes the comments it covers. Owners see everyone's summaries, instructors
-only their own. The weekly job that writes the summaries is not part of the server yet.
+only their own. The Tutor page shows what `/dashboard` shows: owners can switch between
+all courses on the server, instructors see only theirs. The weekly job that writes the summaries is not part of the server yet.
 A personal token proves who is asking, a class token does not, so a class token can
 never hand in homework.
 

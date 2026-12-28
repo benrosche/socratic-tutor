@@ -74,6 +74,11 @@ th { color:var(--muted); font-weight:600; font-size:.82rem; }
 .grid td, .grid th { white-space:nowrap; }
 .grid th:first-child, .grid td:first-child { position:sticky; left:0; background:var(--bg); }
 .grid td a { text-decoration:none; }
+.bars td { border:0; padding:.2rem .6rem .2rem 0; vertical-align:middle; }
+.bars td:first-child { width:45%; overflow-wrap:anywhere; } .bars td:last-child { width:7rem; padding-right:0; }
+progress { display:block; width:100%; height:.8rem; appearance:none; border:0; border-radius:3px; overflow:hidden; background:var(--card); }
+progress::-webkit-progress-bar { background:var(--card); }
+progress::-webkit-progress-value { background:var(--accent); } progress::-moz-progress-bar { background:var(--accent); }
 .said { white-space:pre-wrap; overflow-wrap:anywhere; }
 .tag { font-size:.78rem; }
 footer { border-top:1px solid var(--line); margin-top:3rem; padding-top:.8rem; color:var(--muted); font-size:.76rem; line-height:1.45; }
