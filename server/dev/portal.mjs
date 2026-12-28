@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 
-const DATABASE_URL = process.env.DEV_DATABASE_URL ?? 'postgresql://postgres:test@127.0.0.1:5433/tutor_dev';
+const DATABASE_URL = process.env.DEV_DATABASE_URL ?? `postgresql://postgres:test@127.0.0.1:${process.env.DEV_DB_PORT ?? 5433}/tutor_dev`;
 const db = new URL(DATABASE_URL);
 if (!['127.0.0.1', 'localhost'].includes(db.hostname) || !db.pathname.endsWith('_dev') || process.env.RAILWAY_ENVIRONMENT) {
     console.error('Refusing to start: this practice server only works with a local database whose name ends in _dev.');
@@ -90,6 +90,21 @@ async function seed() {
         await data.saveFeedback(person, null, person.role === 'owner'
             ? 'More worked examples before the quiz would help.'
             : 'The live coding is fast. Could we pause after each step?', today);
+    }
+}
+
+// The database may still be starting, above all after it was closed abruptly.
+for (let tries = 1; ; tries++) {
+    try {
+        await getPool().query('select 1');
+        break;
+    } catch (err) {
+        if (tries === 1) console.log('Waiting for the local database. Is `npm run dev:db` running in another terminal?');
+        if (tries === 60) {
+            console.error(`No database after a minute: ${err.message}`);
+            process.exit(1);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
     }
 }
 

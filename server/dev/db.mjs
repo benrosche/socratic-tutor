@@ -28,7 +28,31 @@ const db = new EmbeddedPostgres({
 });
 
 if (!fs.existsSync(path.join(databaseDir, 'PG_VERSION'))) await db.initialise();
-await db.start();
+
+/** Whether a database from an earlier start still answers. */
+async function alreadyRunning() {
+    const probe = db.getPgClient();
+    probe.on('error', () => {});
+    try {
+        await probe.connect();
+        await probe.end();
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+if (await alreadyRunning()) {
+    console.log(`The local Postgres is already running on port ${port}. Nothing to do.`);
+    process.exit(0);
+}
+try {
+    await db.start();
+} catch {
+    console.error(`Postgres could not start on port ${port}. Usually a part of an earlier one is still there.`);
+    console.error('End it in the Task Manager (postgres.exe) and try again, or set DEV_DB_PORT to another port.');
+    process.exit(1);
+}
 
 const client = db.getPgClient();
 await client.connect();
