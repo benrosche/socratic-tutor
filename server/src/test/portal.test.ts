@@ -694,7 +694,122 @@ describe('deadlines', () => {
     });
 });
 
+describe('exercises', () => {
+    const list = `${C}/staff/exercises/${SLUG}`;
+    const third = `# 3. Draw it \`{${SLUG}-3}\`\n\nPlot <b>cars</b>.\n\n${f}{r}\n#| task: ${SLUG}-3\n\n# Your code here\n${f}`;
+
+    it('open for students, with their own answer only', async () => {
+        const ada = await signIn('ada-demo');
+        const bo = await signIn('bo-demo');
+        const url = `${C}/homework/${SLUG}/${SLUG}-1`;
+        assert.match(await ada.text(`${C}/homework/${SLUG}`), new RegExp(`href="${url}"`));
+        assert.match(await ada.text(url), /Not handed in[\s\S]*Your code here/);
+        await ada.handIn(ONE);
+        assert.match(await ada.text(url), /Your answer<[\s\S]*nrow\(cars\)/);
+        assert.doesNotMatch(await bo.text(url), /nrow\(cars\)/);
+        assert.equal((await ada.get(`${C}/homework/${SLUG}/${SLUG}-9`)).status, 404);
+        at('2027-01-20 12:00');
+        assert.equal((await ada.get(url)).status, 404, 'before it opens');
+    });
+    it('can be added, edited and deleted by owner and instructor, and by no student', async () => {
+        const ada = await signIn('ada-demo');
+        for (const url of ['', '/new', `/${SLUG}-1`]) assert.equal((await ada.get(list + url)).status, 404, url);
+        assert.equal((await ada.get(`${C}/staff/exercises`)).status, 404);
+        for (const url of ['/new', `/${SLUG}-1`, `/${SLUG}-1/delete`, `/${SLUG}-1/restore`]) {
+            assert.equal((await ada.post(list + url, { text: third })).status, 404, url);
+        }
+
+        const ina = await signIn('ina-demo');
+        const olu = await signIn('olu-demo');
+        assert.match(await ina.text(`${list}/new`), new RegExp(`task: ${SLUG}-3`));
+        assert.equal((await ina.post(`${list}/new`, { text: third.replace(/\n/g, '\r\n') })).status, 303);
+        assert.match(await ada.text(`${C}/homework/${SLUG}/${SLUG}-3`), /3\. Draw it[\s\S]*Plot &lt;b&gt;cars/);
+        assert.equal((await olu.post(`${list}/${SLUG}-3`, { text: third.replace('Draw it', 'Plot it') })).status, 303);
+        assert.match(await ada.text(`${C}/homework/${SLUG}`), /3\. Plot it/);
+        assert.equal((await olu.post(`${list}/${SLUG}-3/delete`)).status, 303);
+        assert.doesNotMatch(await ada.text(`${C}/homework/${SLUG}`), /Plot it/);
+        assert.equal((await ada.get(`${C}/homework/${SLUG}/${SLUG}-3`)).status, 404);
+        const { rows } = await getPool().query(`select action from audit_log where action like '%exercise' order by id`);
+        assert.deepEqual(rows.map((r) => r.action), ['add_exercise', 'edit_exercise', 'delete_exercise']);
+    });
+    it('keep their answers when deleted, stop counting, and come back', async () => {
+        const ada = await signIn('ada-demo');
+        await ada.handIn(ONE);
+        const ina = await signIn('ina-demo');
+        await ina.post(`${list}/${SLUG}-2/delete`);
+        assert.match(await ada.text(`${C}/homework`), />Handed in</);
+        await ina.post(`${list}/${SLUG}-2/restore`);
+        assert.match(await ada.text(`${C}/homework`), />Incomplete</);
+
+        await ina.post(`${list}/${SLUG}-1/delete`);
+        assert.equal((await statuses('ada-demo'))[`${SLUG}-1`], 'submitted');
+        assert.equal((await ina.post(`${list}/${SLUG}-2/delete`)).status, 400, 'the last one');
+        // A deleted ID is not given to a different exercise.
+        await ina.post(`${list}/new`, { text: third });
+        await ina.post(`${list}/${SLUG}-3/delete`);
+        assert.match(await ina.text(`${list}/new`), new RegExp(`${SLUG}-4`));
+    });
+    it('still count as blank in a file from before an edit', async () => {
+        const ina = await signIn('ina-demo');
+        const text = `# 2. Explain the result \`{${SLUG}-2}\`\n\nNew wording.\n\n${f}{r}\n#| task: ${SLUG}-2\nmean(c(1, 2, 6))\n${f}`;
+        assert.equal((await ina.post(`${list}/${SLUG}-2`, { text })).status, 303);
+        await (await signIn('ada-demo')).handIn(ONE);
+        assert.deepEqual(await statuses('ada-demo'), { [`${SLUG}-1`]: 'submitted' });
+    });
+    it('refuse text that would break the match with students\' files or show a solution', async () => {
+        const ina = await signIn('ina-demo');
+        for (const text of [
+            'No heading', third.replaceAll(`${SLUG}-3`, `${SLUG}-1`), `Intro\n\n${third}`, `${third}\n\n# Another heading\n\ntext`,
+            third.replace(`#| task: ${SLUG}-3\n`, ''), `${third}\n\n::: {.callout-tip title="Solution"}\n1\n:::`,
+        ]) {
+            const res = await ina.post(`${list}/new`, { text });
+            assert.equal(res.status, 400, text);
+        }
+        assert.equal((await getPool().query('select 1 from assignment_exercises')).rowCount, 2);
+        at('2027-02-02 12:00');
+        assert.equal((await ina.post(`${list}/new`, { text: third })).status, 400, 'closed');
+    });
+    it('keep changes made in the portal when the file is loaded again', async () => {
+        const ina = await signIn('ina-demo');
+        await ina.post(`${list}/new`, { text: third });
+        await ina.post(`${list}/${SLUG}-1`, { text: `# 1. Portal title \`{${SLUG}-1}\`\n\nIn words.` });
+        await ina.post(`${list}/${SLUG}-2/delete`);
+        const again = (overwrite: boolean) => saveHomework({
+            course: COURSE, ...readHomeworkFile(`${SLUG}.qmd`, STARTER), overwrite,
+            opensAt: parseLocal('2027-01-22 08:00')!, dueAt: parseLocal('2027-01-28 23:59')!, closesAt: parseLocal('2027-01-31 23:59')!,
+        });
+        assert.deepEqual((await again(false)).sort(), [`${SLUG}-1`, `${SLUG}-2`, `${SLUG}-3`]);
+        const ada = await signIn('ada-demo');
+        const page = await ada.text(`${C}/homework/${SLUG}`);
+        assert.match(page, /Portal title[\s\S]*Draw it/);
+        assert.doesNotMatch(page, /Explain the result/);
+        assert.deepEqual((await again(true)).sort(), [`${SLUG}-2`, `${SLUG}-3`]);
+        assert.match(await ada.text(`${C}/homework/${SLUG}`), /Count the rows/);
+    });
+});
+
 describe('staff', () => {
+    it('can overrule the tutor, both owner and instructor, and it is recorded who did', async () => {
+        const ada = await signIn('ada-demo');
+        await ada.handIn(BOTH);
+        // As the tutor will do in step 2: accepted, by no person.
+        await getPool().query(`update exercise_status set status = 'accepted', accepted_at = now()`);
+        const here = `${C}/staff/${await personId('ada-demo')}/${SLUG}`;
+        const ina = await signIn('ina-demo');
+        const olu = await signIn('olu-demo');
+        await ina.post(`${here}/status`, { status: 'open', task: `${SLUG}-1` });
+        await ina.post(`${here}/status`, { status: 'open', task: `${SLUG}-1` });
+        assert.equal((await statuses('ada-demo'))[`${SLUG}-1`], 'open');
+        await olu.post(`${here}/status`, { status: 'accepted' });
+        assert.deepEqual(Object.values(await statuses('ada-demo')), ['accepted', 'accepted']);
+        const { rows } = await getPool().query(`select action, detail from audit_log where action in ('accept', 'reopen') order by id`);
+        assert.deepEqual(rows, [
+            { action: 'reopen', detail: { changes: [{ taskId: `${SLUG}-1`, from: 'accepted', byTutor: true }] } },
+            { action: 'accept', detail: { changes: [{ taskId: `${SLUG}-1`, from: 'open', byTutor: false }] } },
+        ]);
+        assert.match(await ina.text(here), /Olu Owner accepted[\s\S]*Ina Structor reopened[\s\S]*the tutor had accepted it/);
+        assert.doesNotMatch(await ada.text(`${C}/homework/${SLUG}/${SLUG}-1`), /Ina Structor|Olu Owner/);
+    });
     it('see the class, accept, reopen, and excuse, and it is written down', async () => {
         const ada = await signIn('ada-demo');
         await ada.handIn(ONE);

@@ -5,12 +5,13 @@ import multer from 'multer';
 import { normalizeStudent } from '../usernames.js';
 import type { PortalConfig } from './config.js';
 import {
-    assignments, claimRosterEntries, classTable, createSession, deleteSession, dueFor, exercises, exerciseStates,
-    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, issueToken, peopleForAccount, revokeToken,
-    roster, saveFeedback, sessionAccount, staffOf, setExtension, setStatus, submissions, summarize, tokenInfo,
-    type Assignment, type Person, type Summary,
+    addExercise, assignments, claimRosterEntries, classTable, createSession, deleteSession, dueFor, editExercise, ExerciseProblem, exercises, exerciseStates,
+    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, issueToken, nextTaskId, peopleForAccount, revokeToken,
+    roster, saveFeedback, sessionAccount, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo,
+    type Assignment, type Exercise, type Person, type Summary,
 } from './data.js';
 import { bulkZip, downloadName, sendFile } from './downloads.js';
+import { exerciseTemplate, readExercise } from './homework.js';
 import { html, page, SCRIPT, STYLE, type Html } from './html.js';
 import { randomToken, rateLimiter, readCookie, requireSameOrigin } from './security.js';
 import { formatExact, formatTime, isPast, parseLocal, toLocalInput } from './time.js';
@@ -191,10 +192,10 @@ export function portalRouter(config: PortalConfig): Router {
     const staff = only('instructor', 'owner');
     const owner = only('owner');
 
-    const send = (res: PortalResponse, active: string, title: string, body: Html, opts: { status?: number; wide?: boolean } = {}): void => {
+    const send = (res: PortalResponse, active: string, title: string, body: Html, opts: { status?: number } = {}): void => {
         const { me } = res.locals;
         // For staff, the pages reached through Manage keep Manage highlighted.
-        if (isStaff(me) && ['people', 'homework', 'setup'].includes(active)) active = 'manage';
+        if (isStaff(me) && ['people', 'homework', 'setup', 'exercises'].includes(active)) active = 'manage';
         const link = (key: string, path: string, label: string) =>
             html`<a class="${active === key ? 'on' : ''}" href="${home(me)}${path}">${label}</a>`;
         const nav = html`<nav>
@@ -202,7 +203,7 @@ export function portalRouter(config: PortalConfig): Router {
                 ? [link('staff', '/staff', 'Home'), link('feedback', '/feedback', 'Feedback'), link('manage', '/staff/manage', 'Manage')]
                 : [link('homework', '/homework', 'Homework'), link('setup', '/setup', 'Tutor setup'), link('feedback', '/feedback', 'Feedback')]}
             <form method="post" action="/portal/logout"><span class="muted">${me.github}</span><button class="quiet">Sign out</button></form></nav>`;
-        res.status(opts.status ?? 200).type('html').send(page({ title, nav, body, wide: opts.wide }));
+        res.status(opts.status ?? 200).type('html').send(page({ title, nav, body }));
     };
 
     course.get('/', (_req, res: PortalResponse) => {
@@ -247,6 +248,8 @@ export function portalRouter(config: PortalConfig): Router {
             })}`);
     });
 
+    const label = { open: 'Not handed in', follow_up: 'Question open', submitted: 'Handed in', accepted: 'Accepted' };
+
     const showHomework = async (res: PortalResponse, a: Assignment, problem?: string): Promise<void> => {
         const { me } = res.locals;
         const [all, states, [ext], files] = await Promise.all([
@@ -255,14 +258,13 @@ export function portalRouter(config: PortalConfig): Router {
         const s = summarize(a, all, states, ext);
         const t = now();
         const open = t >= a.opens_at && !isPast(t, a.closes_at);
-        const label = { open: 'Not handed in', follow_up: 'Question open', submitted: 'Handed in', accepted: 'Accepted' };
 
         send(res, 'homework', a.title, html`<h1>${a.title}</h1>
             <p>${t >= a.opens_at && html`${progress(s)}<br>`}<span class="muted">${dates(a, s)}</span></p>
             ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
             ${t >= a.opens_at && html`<div class="scroll"><table>${all.map((e) => {
                 const status = states.find((x) => x.task_id === e.task_id)?.status ?? 'open';
-                return html`<tr><td>${e.title || e.task_id}</td>
+                return html`<tr><td><a href="${home(me)}/homework/${a.slug}/${e.task_id}">${e.title || e.task_id}</a></td>
                     <td class="${status === 'accepted' ? 'good' : status === 'open' ? 'muted' : ''}">${label[status]}</td></tr>`;
             })}</table></div>`}
             ${open && html`<h2>Upload your homework</h2>
@@ -281,6 +283,28 @@ export function portalRouter(config: PortalConfig): Router {
         const a = await findAssignment(res.locals.me.course, req.params.slug);
         if (a) await showHomework(res, a);
         else notFound(res);
+    });
+
+    course.get('/homework/:slug/:task', async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const a = await findAssignment(me.course, req.params.slug);
+        const e = a && now() >= a.opens_at && (await exercises([a.id])).find((x) => x.task_id === req.params.task);
+        if (!a || !e) {
+            notFound(res);
+            return;
+        }
+        const [states, [ext]] = await Promise.all([exerciseStates([a.id], me.id), extensions([a.id], me.id)]);
+        const mine = states.find((x) => x.task_id === e.task_id);
+        const status = mine?.status ?? 'open';
+        send(res, 'homework', e.title || e.task_id, html`<p><a href="${home(me)}/homework/${a.slug}">${a.title}</a></p>
+            <h1>${e.title || e.task_id}</h1>
+            <p class="${status === 'accepted' ? 'good' : ''}">${label[status]}${mine?.answered_at && html`<br>
+                <span class="muted">Your answer arrived ${formatTime(mine.answered_at)}${isPast(mine.answered_at, dueFor(a, ext)) && ', after the deadline'}</span>`}</p>
+            ${mine?.work && html`<h2>Your answer</h2><pre>${mine.work}</pre>`}
+            <h2>The exercise</h2>
+            <p class="muted">Answer it in your homework file in Positron. If it is missing there, or looks different, copy it from here.</p>
+            <pre id="exercise">${e.starter}</pre>
+            <button type="button" class="quiet" data-copy="exercise" hidden>Copy</button>`);
     });
 
     const receive = multer({ storage: multer.memoryStorage(), defParamCharset: 'utf8', limits: { fileSize: MAX_BYTES, files: 1, fields: 5 } }).single('file');
@@ -512,8 +536,7 @@ install_tutor(
                 <td>${displayName(person)}<br><span class="muted tag">${githubLabel(person)}${person.section && ` · ${person.section}`}</span></td>
                 ${homework.map((a, i) => html`<td><a href="${home(me)}/staff/${person.id}/${a.slug}">${cell(a, cells[i])}</a></td>`)}</tr>`)}
             </table></div>
-            <p class="muted">Incomplete means that some exercises are not answered. Select a status to see which ones, read the answers, accept or reopen them, give an extension, or excuse the homework.</p>`}`,
-        { wide: true });
+            <p class="muted">Incomplete means that some exercises are not answered. Select a status to see which ones, read the answers, accept or reopen them, give an extension, or excuse the homework.</p>`}`);
     });
 
     course.get('/staff/download/:slug', staff, async (req, res: PortalResponse) => {
@@ -533,6 +556,7 @@ install_tutor(
         send(res, 'manage', 'Manage', html`<h1>Manage</h1>
             ${me.role === 'owner' && card('/staff/people', 'People',
                 'Who is in the course, their role, and whether they have signed in and set up the tutor.')}
+            ${card('/staff/exercises', 'Exercises', 'Add, edit, or delete the exercises of a homework.')}
             ${card('/homework', 'Homework as students see it', 'The dates and exercises of each homework, and the upload form.')}
             ${card('/setup', 'Tutor setup', 'Optional. An install command for you, to try the tutor the way students use it.')}`);
     });
@@ -548,8 +572,114 @@ install_tutor(
                 <td>${p.signed_in ? 'yes' : 'not yet'}</td>
                 <td>${p.last_used_at ? formatTime(p.last_used_at) : p.has_token ? 'not yet' : 'no token'}</td>
                 <td>${p.has_token && html`<form method="post" action="${home(me)}/staff/people/${p.id}/revoke"><button class="quiet">Revoke token</button></form>`}</td></tr>`)}
-            </table></div>`, { wide: true });
+            </table></div>`);
     });
+
+    // --- exercises: registered before /staff/:person/:slug ---
+
+    course.get('/staff/exercises', staff, async (_req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const list = await assignments(me.course);
+        const all = await exercises(list.map((a) => a.id));
+        send(res, 'exercises', 'Exercises', html`<h1>Exercises</h1>
+            ${list.length === 0 && html`<p class="muted">No homework yet.</p>`}
+            ${list.map((a) => {
+                const n = all.filter((e) => e.assignment_id === a.id).length;
+                return html`<a class="card" href="${home(me)}/staff/exercises/${a.slug}"><strong>${a.title}</strong>
+                    <div class="muted">${n} ${n === 1 ? 'exercise' : 'exercises'} · due ${formatTime(a.due_at)}</div></a>`;
+            })}`);
+    });
+
+    /** Runs a handler for one homework, and one of its exercises if the address names one, or answers 404. */
+    const forExercise = (handler: (req: Request, res: PortalResponse, a: Assignment, all: Exercise[], e: Exercise | undefined) => Promise<void>) =>
+        async (req: Request, res: PortalResponse): Promise<void> => {
+            const a = await findAssignment(res.locals.me.course, String(req.params.slug));
+            const all = a ? await exercises([a.id], true) : [];
+            const e = all.find((x) => x.task_id === req.params.task);
+            if (a && (e || req.params.task === undefined)) await handler(req, res, a, all, e);
+            else notFound(res);
+        };
+
+    const showExercises = async (res: PortalResponse, a: Assignment, all: Exercise[], problem?: string): Promise<void> => {
+        const here = `${home(res.locals.me)}/staff/exercises/${a.slug}`;
+        const answers = await exerciseStates([a.id]);
+        const card = (e: Exercise): Html => {
+            const n = answers.filter((x) => x.task_id === e.task_id && x.work).length;
+            return html`<div class="card"><div class="top"><strong>${e.title || e.task_id}</strong><span class="muted">${n} ${n === 1 ? 'answer' : 'answers'}</span></div>
+                <div class="muted">${e.task_id}</div>
+                <form class="row" method="post" action="${here}/${e.task_id}/${e.removed ? 'restore' : 'delete'}">
+                    ${!e.removed && html`<a class="button quiet" href="${here}/${e.task_id}">Edit</a>`}
+                    <button class="quiet">${e.removed ? 'Put back' : 'Delete'}</button></form></div>`;
+        };
+        const removed = all.filter((e) => e.removed);
+        send(res, 'exercises', a.title, html`<p><a href="${home(res.locals.me)}/staff/exercises">Exercises</a></p>
+            <h1>${a.title}</h1>
+            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
+            ${all.filter((e) => !e.removed).map(card)}
+            ${isPast(now(), a.closes_at)
+                ? html`<p class="muted">This homework is closed, so no exercise can be added.</p>`
+                : html`<p><a class="button" href="${here}/new">Add an exercise</a></p>`}
+            <p class="muted">Changes here do not reach the homework file on the students' computers. Change that file in the course
+                repository too, or ask students to copy the exercise from its page in the portal.</p>
+            ${removed.length > 0 && html`<h2>Deleted</h2><p class="muted">Students no longer see these and they do not count. Their answers are kept.</p>${removed.map(card)}`}`,
+        { status: problem ? 400 : 200 });
+    };
+
+    const showEditor = (res: PortalResponse, a: Assignment, taskId: string, isNew: boolean, text: string, problem?: string): void => {
+        const list = `${home(res.locals.me)}/staff/exercises/${a.slug}`;
+        send(res, 'exercises', isNew ? 'New exercise' : 'Edit exercise', html`<p><a href="${list}">${a.title}</a></p>
+            <h1>${isNew ? 'New exercise' : 'Edit exercise'}</h1>
+            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
+            <form method="post" action="${list}/${isNew ? 'new' : taskId}">
+                <label for="text">The exercise as students see it, without the solution. Keep the ID <code>${taskId}</code> in the heading and the chunk.</label>
+                <textarea class="code" id="text" name="text" required spellcheck="false">${text}</textarea>
+                <p class="row"><button>Save</button><a class="button quiet" href="${list}">Cancel</a></p></form>
+            <p class="muted">${isNew
+                ? 'Students who already handed in this homework will show as incomplete until they answer the new exercise.'
+                : 'Answers that students already handed in stay as they are.'}</p>`,
+        { status: problem ? 400 : 200 });
+    };
+
+    course.get('/staff/exercises/:slug', staff, forExercise((_req, res, a, all) => showExercises(res, a, all)));
+
+    course.get('/staff/exercises/:slug/new', staff, forExercise(async (_req, res, a) => {
+        const id = await nextTaskId(a);
+        showEditor(res, a, id, true, exerciseTemplate(id));
+    }));
+
+    course.post('/staff/exercises/:slug/new', staff, forExercise(async (req, res, a, all) => {
+        if (isPast(now(), a.closes_at)) return showExercises(res, a, all, 'This homework is closed, so no exercise can be added.');
+        const id = await nextTaskId(a);
+        const text = field(req, 'text');
+        const read = readExercise(text, id);
+        if (typeof read === 'string') return showEditor(res, a, id, true, text, read);
+        await addExercise(res.locals.me, a, read);
+        res.redirect(303, `${home(res.locals.me)}/staff/exercises/${a.slug}`);
+    }));
+
+    course.get('/staff/exercises/:slug/:task', staff, forExercise(async (_req, res, a, _all, e) => {
+        showEditor(res, a, e!.task_id, false, e!.starter);
+    }));
+
+    course.post('/staff/exercises/:slug/:task', staff, forExercise(async (req, res, a, _all, e) => {
+        const text = field(req, 'text');
+        const read = readExercise(text, e!.task_id);
+        if (typeof read === 'string') return showEditor(res, a, e!.task_id, false, text, read);
+        await editExercise(res.locals.me, a, read);
+        res.redirect(303, `${home(res.locals.me)}/staff/exercises/${a.slug}`);
+    }));
+
+    for (const action of ['delete', 'restore'] as const) {
+        course.post(`/staff/exercises/:slug/:task/${action}`, staff, forExercise(async (_req, res, a, all, e) => {
+            try {
+                await setRemoved(res.locals.me, a, e!.task_id, action === 'delete');
+            } catch (err) {
+                if (!(err instanceof ExerciseProblem)) throw err;
+                return showExercises(res, a, all, err.message);
+            }
+            res.redirect(303, `${home(res.locals.me)}/staff/exercises/${a.slug}`);
+        }));
+    }
 
     const personParam = async (req: Request, me: Person): Promise<Person | null> =>
         /^\d{1,15}$/.test(String(req.params.person)) ? findPerson(me.course, Number(req.params.person)) : null;
@@ -576,8 +706,9 @@ install_tutor(
 
     const showStudent = async (res: PortalResponse, person: Person, a: Assignment, problem?: string): Promise<void> => {
         const { me } = res.locals;
-        const [all, states, [ext], files] = await Promise.all([
+        const [all, states, [ext], files, changes] = await Promise.all([
             exercises([a.id]), exerciseStates([a.id], person.id), extensions([a.id], person.id), submissions(a.id, person.id),
+            statusChanges(a.id, person.id),
         ]);
         const s = summarize(a, all, states, ext);
         const due = dueFor(a, ext);
@@ -619,7 +750,11 @@ install_tutor(
             <h2>Files</h2>
             ${files.length === 0 && html`<p class="muted">Nothing uploaded.</p>`}
             ${files.map((f) => html`<p>${formatTime(f.received_at)}${isPast(f.received_at, due) && html` <span class="warn tag">late</span>`}:
-                <a href="${home(me)}/file/${f.id}">download</a>, <a href="${home(me)}/receipt/${f.id}">receipt</a></p>`)}`,
+                <a href="${home(me)}/file/${f.id}">download</a>, <a href="${home(me)}/receipt/${f.id}">receipt</a></p>`)}
+
+            ${changes.length > 0 && html`<h2>Changes by staff</h2>
+                ${changes.map((c) => html`<p class="muted">${formatTime(c.at)}: ${c.by} ${c.action === 'accept' ? 'accepted' : 'reopened'}
+                    ${c.changes.map((x) => x.taskId + (x.byTutor ? ' (the tutor had accepted it)' : '')).join(', ')}</p>`)}`}`,
         { status: problem ? 400 : 200 });
     };
 

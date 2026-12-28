@@ -71,6 +71,32 @@ export function parseHomework(content: string): ParsedExercise[] {
     return [...found].map(([taskId, e]) => ({ taskId, title: e.title, text: e.lines.join('\n').trim() }));
 }
 
+/** What a new exercise starts from. */
+export const exerciseTemplate = (taskId: string): string => `# ${taskId.match(/\d+$/)}. Title \`{${taskId}}\`
+
+**REPEAT.** Write the question here.
+
+\`\`\`{r}
+#| task: ${taskId}
+
+# Your code here
+\`\`\``;
+
+/** Reads one exercise typed into the portal. Returns it, or says what is wrong. */
+export function readExercise(input: string, taskId: string): ParsedExercise | string {
+    const text = input.replace(/\r\n?/g, '\n').trim();
+    if (text.length > 20_000) return 'This text is too long.';
+    if (/title\s*=\s*"Solution"/.test(text)) return 'This text contains a Solution callout, which students would see. Please remove it.';
+    const parsed = parseHomework(text);
+    if (parsed.length !== 1 || parsed[0].taskId !== taskId || !parsed[0].title || parsed[0].text !== text) {
+        return `The text must start with one heading that ends in \`{${taskId}}\` and contain only this exercise.`;
+    }
+    if (/^\s*```+\s*\{r/m.test(text) && !text.split('\n').some((line) => line.match(MARKER)?.[1] === taskId)) {
+        return `The code chunk needs the line "#| task: ${taskId}", so that the tutor recognizes the exercise.`;
+    }
+    return parsed[0];
+}
+
 /** Whether two versions of an exercise differ in more than spacing. */
 export function sameWork(a: string, b: string): boolean {
     const squash = (s: string) => s.replace(/\s+/g, ' ').trim();

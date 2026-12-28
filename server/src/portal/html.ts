@@ -32,12 +32,12 @@ export const STYLE = `
   :root { --bg:#15171a; --fg:#e8e8e8; --muted:#9aa0a6; --line:#2c3036; --card:#1c1f23; --accent:#76a7c8; --on:#10202b;
           --good:#7fc784; --warn:#ff9b52; }
 }
+html { scrollbar-gutter:stable; }
 * { box-sizing:border-box; }
 [hidden] { display:none !important; }
 body { margin:0; background:var(--bg); color:var(--fg);
        font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
-.wrap { max-width:820px; margin:0 auto; padding:1.25rem 1rem 3rem; }
-.wide .wrap { max-width:1200px; }
+.wrap { max-width:960px; margin:0 auto; padding:1.25rem 1rem 3rem; }
 h1 { font-size:1.45rem; line-height:1.3; margin:1.5rem 0 .4rem; }
 h2 { font-size:1.08rem; margin:2rem 0 .5rem; }
 p { margin:.4rem 0 .9rem; }
@@ -61,6 +61,7 @@ input[type=file], input[type=datetime-local] { font:inherit; max-width:100%; min
   border-radius:8px; background:var(--bg); color:var(--fg); }
 textarea { display:block; width:100%; min-height:9rem; font:inherit; padding:.6rem; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); }
 fieldset { border:0; padding:0; margin:0 0 .8rem; } legend { padding:0; }
+.code { min-height:20rem; font:.85rem/1.5 ui-monospace,Consolas,Menlo,monospace; }
 .choice { display:flex; align-items:baseline; gap:.6rem; padding:.45rem 0; }
 input[type=file] { display:block; width:100%; margin:.5rem 0 .8rem; }
 form.row, .row { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; margin:.6rem 0; }
@@ -90,14 +91,14 @@ document.querySelectorAll('button[data-copy]').forEach(function (button) {
 });
 `;
 
-export function page(p: { title: string; body: Html; nav?: Html; wide?: boolean }): string {
+export function page(p: { title: string; body: Html; nav?: Html }): string {
     return '<!doctype html>\n' + html`<html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>${p.title}</title>
 <link rel="stylesheet" href="/portal/portal.css">
-</head><body class="${p.wide ? 'wide' : ''}"><div class="wrap">
+</head><body><div class="wrap">
 ${p.nav}
 ${p.body}
 <footer>This portal stores your submissions and your conversations with the tutor, which your instructors can read.

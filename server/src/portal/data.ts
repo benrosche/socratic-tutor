@@ -229,14 +229,78 @@ export interface Exercise {
     task_id: string;
     title: string;
     starter: string;
+    old_starters: string[];
+    removed: boolean;
 }
 
-export async function exercises(assignmentIds: number[]): Promise<Exercise[]> {
+/** The exercises that count. Removed ones only on request. */
+export async function exercises(assignmentIds: number[], withRemoved = false): Promise<Exercise[]> {
     return many<Exercise>(
-        `select assignment_id::int, task_id, title, starter from assignment_exercises
-         where assignment_id = any($1) order by assignment_id, position`,
-        [assignmentIds]
+        `select assignment_id::int, task_id, title, starter, old_starters, removed_at is not null as removed
+         from assignment_exercises where assignment_id = any($1) and ($2 or removed_at is null)
+         order by assignment_id, position, task_id`,
+        [assignmentIds, withRemoved]
     );
+}
+
+/** Something staff can fix. The message is shown to them. */
+export class ExerciseProblem extends Error {}
+
+/** The next exercise ID never used in this homework, not even by a removed exercise. */
+export async function nextTaskId(a: Assignment): Promise<string> {
+    const rows = await many<{ task_id: string }>(
+        `select task_id from assignment_exercises where assignment_id = $1
+         union select task_id from turns where assignment_id = $1
+         union select task_id from tasks where course = $2 and notebook = $3`,
+        [a.id, a.course, a.slug]
+    );
+    const numbers = rows.map((r) => Number(r.task_id.match(/-(\d+)$/)?.[1] ?? 0));
+    return `${a.slug}-${Math.max(0, ...numbers) + 1}`;
+}
+
+export async function addExercise(actor: Person, a: Assignment, e: ParsedExercise): Promise<void> {
+    await transaction(async (db) => {
+        await db.query('select 1 from assignments where id = $1 for update', [a.id]);
+        const { rowCount } = await db.query(
+            `insert into assignment_exercises (assignment_id, task_id, position, title, starter, edited_at)
+             select $1, $2, coalesce(max(position), 0) + 1, $3, $4, now() from assignment_exercises where assignment_id = $1
+             on conflict do nothing`,
+            [a.id, e.taskId, e.title, e.text]
+        );
+        if (!rowCount) throw new ExerciseProblem(`The ID ${e.taskId} is already taken.`);
+        await db.query(`update tasks set kind = 'homework' where course = $1 and task_id = $2`, [a.course, e.taskId]);
+        await audit(db, { course: a.course, actor, action: 'add_exercise', assignment: a, detail: { taskId: e.taskId } });
+    });
+}
+
+export async function editExercise(actor: Person, a: Assignment, e: ParsedExercise): Promise<void> {
+    await transaction(async (db) => {
+        await db.query(
+            `update assignment_exercises
+             set old_starters = case when starter = $4 then old_starters else array_append(old_starters, starter) end,
+                 title = $3, starter = $4, edited_at = now()
+             where assignment_id = $1 and task_id = $2`,
+            [a.id, e.taskId, e.title, e.text]
+        );
+        await audit(db, { course: a.course, actor, action: 'edit_exercise', assignment: a, detail: { taskId: e.taskId } });
+    });
+}
+
+/** Takes an exercise out of the homework, or puts it back. Answers are kept either way. */
+export async function setRemoved(actor: Person, a: Assignment, taskId: string, removed: boolean): Promise<void> {
+    await transaction(async (db) => {
+        await db.query('select 1 from assignments where id = $1 for update', [a.id]);
+        const { rows } = await db.query<{ n: number }>(
+            `select count(*)::int as n from assignment_exercises
+             where assignment_id = $1 and task_id <> $2 and removed_at is null`, [a.id, taskId]
+        );
+        if (removed && rows[0].n === 0) throw new ExerciseProblem('A homework needs at least one exercise. Add another one first.');
+        await db.query(
+            `update assignment_exercises set removed_at = case when $3 then now() end where assignment_id = $1 and task_id = $2`,
+            [a.id, taskId, removed]
+        );
+        await audit(db, { course: a.course, actor, action: removed ? 'delete_exercise' : 'restore_exercise', assignment: a, detail: { taskId } });
+    });
 }
 
 export async function homeworkTaskIds(course: string): Promise<string[]> {
@@ -247,7 +311,11 @@ export async function homeworkTaskIds(course: string): Promise<string[]> {
     return rows.map((r) => r.task_id);
 }
 
-/** Creates a homework, or updates one that exists. */
+/**
+ * Creates a homework, or updates one that exists. Exercises that staff added, edited
+ * or deleted in the portal stay that way; their IDs are returned. With `overwrite`,
+ * the file's wording replaces edits made in the portal.
+ */
 export async function saveHomework(h: {
     course: string;
     slug: string;
@@ -256,8 +324,9 @@ export async function saveHomework(h: {
     dueAt: Date;
     closesAt: Date;
     exercises: ParsedExercise[];
-}): Promise<void> {
-    await transaction(async (db) => {
+    overwrite?: boolean;
+}): Promise<string[]> {
+    return transaction(async (db) => {
         const { rows } = await db.query<{ id: string }>(
             `insert into assignments (course, slug, type, title, opens_at, due_at, closes_at)
              values ($1, $2, 'homework', $3, $4, $5, $6)
@@ -272,22 +341,36 @@ export async function saveHomework(h: {
 
         // Dropping an exercise somebody has answered would silently hide their work.
         const { rows: answered } = await db.query<{ task_id: string }>(
-            'select distinct task_id from exercise_status where assignment_id = $1 and not (task_id = any($2))',
+            `select distinct s.task_id from exercise_status s join assignment_exercises e using (assignment_id, task_id)
+             where assignment_id = $1 and not (task_id = any($2)) and e.edited_at is null and e.removed_at is null`,
             [id, ids]
         );
         if (answered.length > 0) {
             throw new Error(`Students have already answered ${answered.map((r) => r.task_id).join(', ')}, which this file no longer contains. Nothing was changed.`);
         }
 
-        await db.query('delete from assignment_exercises where assignment_id = $1', [id]);
+        await db.query(
+            `delete from assignment_exercises
+             where assignment_id = $1 and not (task_id = any($2)) and edited_at is null and removed_at is null`, [id, ids]
+        );
         for (const [i, e] of h.exercises.entries()) {
             await db.query(
-                'insert into assignment_exercises (assignment_id, task_id, position, title, starter) values ($1, $2, $3, $4, $5)',
-                [id, e.taskId, i + 1, e.title, e.text]
+                `insert into assignment_exercises as x (assignment_id, task_id, position, title, starter) values ($1, $2, $3, $4, $5)
+                 on conflict (assignment_id, task_id) do update
+                   set position = excluded.position, title = excluded.title, starter = excluded.starter, edited_at = null,
+                       old_starters = case when x.starter = excluded.starter then x.old_starters
+                                           else array_append(x.old_starters, x.starter) end
+                   where x.edited_at is null or $6`,
+                [id, e.taskId, i + 1, e.title, e.text, h.overwrite ?? false]
             );
         }
+        const { rows: kept } = await db.query<{ task_id: string }>(
+            `select task_id from assignment_exercises
+             where assignment_id = $1 and (edited_at is not null or removed_at is not null) order by position`, [id]
+        );
         // In case the solutions were loaded first.
         await db.query(`update tasks set kind = 'homework' where course = $1 and task_id = any($2)`, [h.course, ids]);
+        return kept.map((r) => r.task_id);
     });
 }
 
@@ -484,13 +567,24 @@ export async function setExtension(
 }
 
 /** Accepts or reopens exercises. Reopening means the student has to hand in again. */
+/** Staff accept or reopen exercises, also over the tutor's own decision. What it was before goes into the log. */
 export async function setStatus(
     actor: Person, person: Person, assignment: Assignment, taskIds: string[], status: 'accepted' | 'open'
 ): Promise<void> {
     const accepted = status === 'accepted';
     await transaction(async (db) => {
         await db.query('select 1 from people where id = $1 for update', [person.id]);
-        for (const taskId of taskIds) {
+        const { rows: before } = await db.query<{ task_id: string; status: string; accepted_by: string | null }>(
+            'select task_id, status, accepted_by from exercise_status where person_id = $1 and assignment_id = $2', [person.id, assignment.id]
+        );
+        const changes = taskIds
+            .map((taskId) => {
+                const was = before.find((b) => b.task_id === taskId);
+                return { taskId, from: was?.status ?? 'open', byTutor: was?.status === 'accepted' && was.accepted_by === null };
+            })
+            .filter((c) => c.from !== status);
+        if (changes.length === 0) return;
+        for (const { taskId } of changes) {
             await db.query(
                 `insert into exercise_status (person_id, assignment_id, task_id, status, accepted_by, accepted_at)
                  values ($1, $2, $3, $4, $5, $6)
@@ -501,8 +595,25 @@ export async function setStatus(
                 [person.id, assignment.id, taskId, status, accepted ? actor.id : null, accepted ? new Date() : null]
             );
         }
-        await audit(db, { course: person.course, actor, action: accepted ? 'accept' : 'reopen', person, assignment, detail: { taskIds } });
+        await audit(db, { course: person.course, actor, action: accepted ? 'accept' : 'reopen', person, assignment, detail: { changes } });
     });
+}
+
+export interface StatusChange {
+    at: Date;
+    action: 'accept' | 'reopen';
+    by: string;
+    changes: { taskId: string; from: string; byTutor: boolean }[];
+}
+
+/** Which staff member accepted or reopened what for one student, newest first. */
+export async function statusChanges(assignmentId: number, personId: number): Promise<StatusChange[]> {
+    return many<StatusChange>(
+        `select l.at, l.action, coalesce(nullif(p.name, ''), p.github) as by, l.detail->'changes' as changes
+         from audit_log l join people p on p.id = l.actor_id
+         where l.assignment_id = $1 and l.person_id = $2 and l.action in ('accept', 'reopen') order by l.id desc`,
+        [assignmentId, personId]
+    );
 }
 
 export interface RosterEntry {

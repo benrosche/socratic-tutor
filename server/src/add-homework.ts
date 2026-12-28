@@ -6,7 +6,8 @@
  *       --opens "2027-01-22 08:00" --due "2027-01-28 23:59"
  *
  * Times are Abu Dhabi time. It closes on the Sunday after the deadline at 11:59 PM
- * unless --closes says otherwise.
+ * unless --closes says otherwise. Changes staff made to exercises in the portal are kept,
+ * unless --overwrite says that the file's wording should replace them.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -30,12 +31,13 @@ async function main(): Promise<void> {
             opens: { type: 'string' },
             due: { type: 'string' },
             closes: { type: 'string' },
+            overwrite: { type: 'boolean', default: false },
             'dry-run': { type: 'boolean', default: false },
         },
     });
     const [file] = positionals;
     if (!file || !values.course || !values.opens || !values.due) {
-        throw new Error('Usage: npm run add-homework -- <file.qmd> --course <course> --opens "YYYY-MM-DD HH:MM" --due "YYYY-MM-DD HH:MM" [--closes "..."] [--dry-run]');
+        throw new Error('Usage: npm run add-homework -- <file.qmd> --course <course> --opens "YYYY-MM-DD HH:MM" --due "YYYY-MM-DD HH:MM" [--closes "..."] [--overwrite] [--dry-run]');
     }
 
     const homework = readHomeworkFile(path.basename(file), await fs.readFile(file, 'utf8'));
@@ -55,8 +57,9 @@ async function main(): Promise<void> {
     if (!(await listCourses()).some((c) => c.course === values.course)) {
         throw new Error(`Unknown course "${values.course}". Create it with:  npm run add-course -- ${values.course}`);
     }
-    await saveHomework({ course: values.course, ...homework, opensAt, dueAt, closesAt });
+    const kept = await saveHomework({ course: values.course, ...homework, opensAt, dueAt, closesAt, overwrite: values.overwrite });
     console.log('\nSaved.');
+    if (kept.length > 0) console.log(`Added, edited or deleted in the portal, and left that way: ${kept.join(', ')}`);
 }
 
 main()

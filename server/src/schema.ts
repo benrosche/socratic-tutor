@@ -133,6 +133,13 @@ create table if not exists assignment_exercises (
     primary key (assignment_id, task_id)
 );
 
+-- Exercises can also be edited in the portal. old_starters keeps earlier wordings, so
+-- an exercise left blank in an older copy of the file is still recognized. Removed
+-- exercises stay, with their answers, and their IDs are never used again.
+alter table assignment_exercises add column if not exists old_starters text[] not null default '{}';
+alter table assignment_exercises add column if not exists edited_at timestamptz;
+alter table assignment_exercises add column if not exists removed_at timestamptz;
+
 create table if not exists extensions (
     person_id     bigint      not null references people (id),
     assignment_id bigint      not null references assignments (id),

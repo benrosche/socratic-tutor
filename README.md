@@ -401,6 +401,11 @@ be added later. **Never keep the file in this repository.** Give `add-homework` 
 student version of the file, without solutions: it reads the exercise IDs from it and
 uses its text to recognize exercises left blank.
 
+Owners and instructors can also add, edit, and delete exercises under Manage. A deleted
+exercise is hidden with its answers and can be put back, and its ID is not used again.
+Loading the file again keeps these changes unless you add `--overwrite`, which replaces
+edited wording. The portal does not change the file students have, so change it too.
+
 Deadlines are Abu Dhabi time and include the whole last minute. Homework closes on the
 Sunday after the deadline. In between, work is accepted and marked late, unless the
 student has an extension. Solutions of notebooks named `*_homework` are never sent to

@@ -32,7 +32,7 @@ export function inspect(data: Buffer, expected: Exercise[]): FileReport {
     for (const exercise of expected) {
         const match = parsed.find((p) => p.taskId === exercise.task_id);
         if (!match) report.missing.push(exercise);
-        else if (sameWork(match.text, exercise.starter)) report.blank.push(exercise);
+        else if ([exercise.starter, ...exercise.old_starters].some((s) => sameWork(match.text, s))) report.blank.push(exercise);
         else report.answered.push(match);
     }
     return report;
