@@ -574,13 +574,13 @@ export async function saveRoster(course: string, entries: RosterEntry[], deactiv
 
 // --- FEEDBACK ------------------------------------------------------------------------
 
-export interface Feedback {
-    given_on: string;
-    /** Who it is addressed to. */
-    recipient: string;
-    body: string;
-    /** Null when the student did not give their name. */
-    name: string | null;
+export interface FeedbackBox {
+    recipient: { id: number; name: string };
+    /** Anonymous comments that the next summary will cover. Only their number ever leaves this module for staff. */
+    waiting: number;
+    summaries: { made_on: string; comments: number; body: string }[];
+    /** Comments whose authors gave their name, as written. */
+    signed: { given_on: string; name: string; body: string }[];
 }
 
 /** `author` is null for anonymous feedback, and then nothing about them is stored. */
@@ -592,21 +592,54 @@ export async function saveFeedback(recipient: Person, author: Person | null, bod
 }
 
 /**
- * Feedback `reader` may see: owners all of it, anyone else only what is addressed to
- * them. A null reader is the admin key, which is the owner's. Newest day first; within
- * a day the order is alphabetical, so it does not tell who wrote when.
+ * The feedback `reader` may see, one box per recipient: owners all of them, an
+ * instructor only their own. A null reader is the admin key, which is the owner's.
  */
-export async function feedback(course: string, reader: Person | null, since?: string): Promise<Feedback[]> {
-    const onlyFor = reader === null || reader.role === 'owner' ? null : reader.id;
-    return many<Feedback>(
-        `select to_char(f.given_on, 'YYYY-MM-DD') as given_on, f.body,
-                coalesce(nullif(r.name, ''), r.github) as recipient, coalesce(nullif(p.name, ''), p.github) as name
-         from feedback f join people r on r.id = f.recipient_id left join people p on p.id = f.person_id
-         where f.course = $1 and ($2::bigint is null or f.recipient_id = $2)
-           and ($3::date is null or f.given_on >= $3)
-         order by f.given_on desc, f.body`,
-        [course, onlyFor, since ?? null]
+export async function feedbackBoxes(course: string, reader: Person | null): Promise<FeedbackBox[]> {
+    const all = await staffOf(course);
+    const visible = reader === null || reader.role === 'owner' ? all : all.filter((p) => p.id === reader.id);
+    const ids = visible.map((p) => p.id);
+    const [waiting, summaries, signed] = await Promise.all([
+        many<{ to: number; n: number }>(
+            `select recipient_id::int as to, count(*)::int as n from feedback
+             where recipient_id = any($1) and person_id is null group by 1`, [ids]),
+        many<{ to: number; made_on: string; comments: number; body: string }>(
+            `select recipient_id::int as to, to_char(made_on, 'YYYY-MM-DD') as made_on, comments, body
+             from feedback_summaries where recipient_id = any($1) order by feedback_summaries.made_on desc, id desc`, [ids]),
+        many<{ to: number; given_on: string; name: string; body: string }>(
+            `select f.recipient_id::int as to, to_char(f.given_on, 'YYYY-MM-DD') as given_on, f.body,
+                    coalesce(nullif(p.name, ''), p.github) as name
+             from feedback f join people p on p.id = f.person_id
+             where f.recipient_id = any($1) order by f.given_on desc, f.id desc`, [ids]),
+    ]);
+    const mine = <T extends { to: number }>(rows: T[], id: number) => rows.filter((r) => r.to === id).map(({ to: _, ...rest }) => rest);
+    return visible.map((p) => ({
+        recipient: { id: p.id, name: p.name || p.github || 'Unnamed' },
+        waiting: waiting.find((w) => w.to === p.id)?.n ?? 0,
+        summaries: mine(summaries, p.id),
+        signed: mine(signed, p.id),
+    }));
+}
+
+/** The anonymous comments waiting for a summary. For the summary job only: no page or API may return them. */
+export async function commentsToSummarize(recipientId: number): Promise<{ id: number; body: string }[]> {
+    return many(
+        'select id::int as id, body from feedback where recipient_id = $1 and person_id is null order by body', [recipientId]
     );
+}
+
+/** Saves a summary and deletes exactly the comments it covers, so one that arrived meanwhile waits for the next. */
+export async function saveSummary(recipient: Person, commentIds: number[], body: string, day: string): Promise<void> {
+    await transaction(async (db) => {
+        const { rowCount } = await db.query(
+            'delete from feedback where recipient_id = $1 and person_id is null and id = any($2)', [recipient.id, commentIds]
+        );
+        if (!rowCount || rowCount !== commentIds.length) throw new Error('These comments were already summarized.');
+        await db.query(
+            'insert into feedback_summaries (course, recipient_id, comments, body, made_on) values ($1, $2, $3, $4, $5)',
+            [recipient.course, recipient.id, rowCount, body, day]
+        );
+    });
 }
 
 /** The people students can address feedback to, owners first. */

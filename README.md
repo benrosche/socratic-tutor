@@ -417,15 +417,18 @@ Under `/api/admin/courses/<course>/`, with `Authorization: Bearer <ADMIN_API_KEY
 | `GET submissions?assignment=<slug>` | Uploaded files: who, when, late or not |
 | `GET submissions/<id>/file` | One file |
 | `GET assignments/<slug>/download?section=<section>` | A zip of the newest files |
-| `GET feedback?since=YYYY-MM-DD` | All student feedback, with whom it is for |
+| `GET feedback` | Per recipient: weekly summaries, signed comments, and the number of anonymous comments waiting |
 | `GET roster`, `POST roster` (`text/csv`) | The class list |
 
 ### Who can see what
 
 Students reach only their own records. Instructors see all submissions of their
-course. Owners also manage people and tokens. Students address feedback to one staff
-member: owners read all of it, instructors only their own. It is anonymous unless the
-student adds their name: only the text, the date, and the recipient are stored.
+course. Owners also manage people and tokens. Students can leave
+feedback for each staff member. It is anonymous unless the student adds their name:
+only the text, the date, and the recipient are stored. No page or API returns an
+anonymous comment. Staff see how many there are and a weekly summary, and saving a
+summary deletes the comments it covers. Owners see everyone's summaries, instructors
+only their own. The weekly job that writes the summaries is not part of the server yet.
 A personal token proves who is asking, a class token does not, so a class token can
 never hand in homework.
 

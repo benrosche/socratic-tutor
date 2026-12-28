@@ -197,9 +197,9 @@ create table if not exists sessions (
     expires_at timestamptz not null
 );
 
--- Student feedback, addressed to one staff member. Owners read all of it,
--- instructors only what is addressed to them. person_id is set only when the student chose to
--- give their name. Only the day is kept: an exact time could be matched against
+-- Student comments, addressed to one staff member. person_id is set only when the
+-- student chose to give their name. Comments without a name are never shown to anyone:
+-- they wait here for the weekly summary and are deleted when it is saved. Only the day is kept: an exact time could be matched against
 -- sign-ins or uploads and would give an anonymous author away.
 create table if not exists feedback (
     id         bigserial   primary key,
@@ -208,6 +208,17 @@ create table if not exists feedback (
     person_id  bigint      references people (id),
     body       text        not null,
     given_on   date        not null
+);
+
+-- What staff read instead of the anonymous comments. Owners see all summaries,
+-- instructors only their own.
+create table if not exists feedback_summaries (
+    id           bigserial   primary key,
+    course       text        not null,
+    recipient_id bigint      not null references people (id),
+    comments     integer     not null check (comments > 0),   -- how many it covers
+    body         text        not null,
+    made_on      date        not null
 );
 
 create table if not exists audit_log (

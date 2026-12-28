@@ -6,7 +6,7 @@ import { normalizeStudent } from '../usernames.js';
 import type { PortalConfig } from './config.js';
 import {
     assignments, claimRosterEntries, classTable, createSession, deleteSession, dueFor, exercises, exerciseStates,
-    extensions, feedback, findAssignment, findPerson, findSubmission, issueToken, peopleForAccount, revokeToken,
+    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, issueToken, peopleForAccount, revokeToken,
     roster, saveFeedback, sessionAccount, staffOf, setExtension, setStatus, submissions, summarize, tokenInfo,
     type Assignment, type Person, type Summary,
 } from './data.js';
@@ -62,7 +62,7 @@ export function portalRouter(config: PortalConfig): Router {
         else next();
     });
     router.use(requireSameOrigin(origin));
-    router.use(express.urlencoded({ extended: false, limit: '20kb' }));
+    router.use(express.urlencoded({ extended: false, limit: '100kb' }));
 
     // --- signing in ------------------------------------------------------------
 
@@ -414,28 +414,34 @@ install_tutor(
 
     const feedbackLimit = rateLimiter(10, 60);
 
-    const list = (names: string[]): string => names.join(' and ');
-
-    const showFeedback = async (res: PortalResponse, note?: { text: string; problem?: boolean; draft?: string }): Promise<void> => {
+    const showFeedback = async (res: PortalResponse, note?: { text: string; problem?: boolean; draft?: Request }): Promise<void> => {
         const { me } = res.locals;
         const recipients = await staffOf(me.course);
         const owners = recipients.filter((p) => p.role === 'owner');
-        const readers = (to: Person) => [...new Set([to, ...owners])].map(displayName);
+        const readers = (to: Person): string => {
+            const names = [...new Set([to, ...owners])].map(displayName);
+            return names.length === 1 ? `Only ${names[0]} reads this.` : `${names.join(' and ')} read this.`;
+        };
+        const draft = (name: string): string => (note?.draft ? field(note.draft, name) : '');
 
         send(res, 'feedback', 'Feedback', html`<h1>Feedback</h1>
             ${note && html`<div class="message ${note.problem ? 'problem' : ''}" role="status">${note.text}</div>`}
-            <p>What helps you learn in this course, and what should change?</p>
+            <p>What helps you learn in this course, and what should change? Fill in one box or both.</p>
+            <p class="muted">Your comments are anonymous. Every Monday, Claude, an AI model, summarizes them, and staff read
+                only the summary and how many comments there were. The originals are then deleted. If only a few people write, a summary can still
+                hint at who did, so leave out details that identify you.</p>
             <form method="post" action="${home(me)}/feedback">
-                <fieldset><legend>Who is it for?</legend>
-                ${recipients.map((p) => html`<label class="choice"><input type="radio" name="to" value="${p.id}" required>
-                    <span>${displayName(p)}<br><span class="muted">${readers(p).length === 1 ? 'Only ' : ''}${list(readers(p))} can read it.</span></span></label>`)}</fieldset>
-                <label for="body">Your feedback</label>
-                <textarea id="body" name="body" maxlength="4000" required>${note?.draft}</textarea>
-                <label class="choice"><input type="checkbox" name="named" value="yes"> <span>Include my name, so that I can get an answer</span></label>
+                ${recipients.map((p) => html`<h2><label for="for-${p.id}">For ${displayName(p)}</label></h2>
+                <p class="muted" id="readers-${p.id}">${readers(p)}</p>
+                <textarea id="for-${p.id}" name="for-${p.id}" maxlength="4000" aria-describedby="readers-${p.id}">${draft(`for-${p.id}`)}</textarea>
+                <label class="choice"><input type="checkbox" name="named-${p.id}" value="yes" ${draft(`named-${p.id}`) === 'yes' && html`checked`}>
+                    <span>Add my name to this comment. It is then shown as written, so that I can get an answer.</span></label>`)}
                 <button>Send feedback</button></form>
-            <p class="muted">Without your name, the portal stores only your text, the date, and who it is for, not who wrote it. That also means nobody can reply to you.</p>`,
+            <p class="muted">This page is not read every day. For anything urgent, email your instructors.</p>`,
         { status: note?.problem ? 400 : 200 });
     };
+
+    const comments = (n: number): string => `${n} anonymous ${n === 1 ? 'comment' : 'comments'}`;
 
     course.get('/feedback', async (_req, res: PortalResponse) => {
         const { me } = res.locals;
@@ -443,29 +449,35 @@ install_tutor(
             await showFeedback(res);
             return;
         }
-        const entries = await feedback(me.course, me);
+        const boxes = await feedbackBoxes(me.course, me);
         send(res, 'feedback', 'Feedback', html`<h1>Feedback</h1>
-            <p class="muted">${me.role === 'owner'
-                ? 'You see all feedback. Instructors see only what is addressed to them.'
-                : 'You see the feedback addressed to you. The course owner can read it too.'}
-                Unsigned feedback is anonymous: the portal does not store who wrote it.</p>
-            ${entries.length === 0 && html`<p class="muted">No feedback yet.</p>`}
-            ${entries.map((x) => html`<div class="card"><div class="muted">${x.given_on} · for ${x.recipient} · from ${x.name ?? 'Anonymous'}</div><div class="said">${x.body}</div></div>`)}`);
+            <p class="muted">Anonymous comments are summarized every Monday and then deleted. Nobody sees the originals here.
+                Comments with a name are shown as written. ${me.role === 'owner'
+                ? 'You see the feedback for everyone. Instructors see only their own.'
+                : 'The course owner sees your feedback too.'}</p>
+            ${boxes.map((b) => html`<h2>For ${b.recipient.name}</h2>
+                <div class="message">${b.waiting === 0 ? 'No new anonymous comments.' : `${comments(b.waiting)} so far. The summary comes on Monday.`}</div>
+                ${b.summaries.map((s) => html`<div class="card"><div class="muted">Summary of ${s.made_on} · ${comments(s.comments)}</div>
+                    <div class="said">${s.body}</div></div>`)}
+                ${b.signed.map((x) => html`<div class="card"><div class="muted">${x.given_on} · from ${x.name}</div>
+                    <div class="said">${x.body}</div></div>`)}`)}`);
     });
 
     course.post('/feedback', only('student'), async (req, res: PortalResponse) => {
         const { me } = res.locals;
-        const body = field(req, 'body').trim();
-        const refuse = (text: string) => showFeedback(res, { text, problem: true, draft: body });
+        const refuse = (text: string) => showFeedback(res, { text, problem: true, draft: req });
 
-        const recipient = (await staffOf(me.course)).find((p) => String(p.id) === field(req, 'to'));
-        if (!recipient) return refuse('Please choose who the feedback is for.');
-        if (!body || body.length > 4000) return refuse('Please write between 1 and 4000 characters.');
+        const filled = (await staffOf(me.course))
+            .map((to) => ({ to, body: field(req, `for-${to.id}`).trim(), named: field(req, `named-${to.id}`) === 'yes' }))
+            .filter((x) => x.body);
+        if (filled.length === 0) return refuse('Please write something in at least one box.');
+        if (filled.some((x) => x.body.length > 4000)) return refuse('Please keep each comment under 4000 characters.');
         // Counted in memory only, so no trace of the author is left.
         if (!feedbackLimit.hit(String(me.id))) return refuse('That is a lot of feedback at once. Please try again in an hour.');
 
-        await saveFeedback(recipient, field(req, 'named') === 'yes' ? me : null, body, toLocalInput(now()).slice(0, 10));
-        await showFeedback(res, { text: `Thank you. Your feedback for ${displayName(recipient)} was sent.` });
+        const today = toLocalInput(now()).slice(0, 10);
+        for (const x of filled) await saveFeedback(x.to, x.named ? me : null, x.body, today);
+        await showFeedback(res, { text: `Thank you. Your feedback for ${filled.map((x) => displayName(x.to)).join(' and ')} was sent.` });
     });
 
     // --- staff ---

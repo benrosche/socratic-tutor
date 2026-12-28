@@ -110,10 +110,22 @@ for (let tries = 1; ; tries++) {
 
 await getPool().query(SCHEMA_SQL);
 if (process.argv.includes('--reset')) {
-    await getPool().query(`truncate feedback, audit_log, exercise_status, turns, submissions, extensions,
+    await getPool().query(`truncate feedback, feedback_summaries, audit_log, exercise_status, turns, submissions, extensions,
         assignment_exercises, assignments, personal_tokens, sessions, people, events, tasks, courses restart identity`);
 }
 if ((await data.assignments(COURSE)).length === 0) await seed();
+
+// An example of a weekly summary, written by hand. The real ones are made after deployment.
+if ((await getPool().query('select 1 from feedback_summaries')).rowCount === 0) {
+    const lastMonday = toLocalInput(new Date(sundayNight(now).getTime() - 6 * DAY)).slice(0, 10);
+    for (const person of await data.staffOf(COURSE)) {
+        const texts = ['The pace is fast.', 'Please pause after each step.', 'The examples help.'];
+        for (const text of texts) await data.saveFeedback(person, null, text, lastMonday);
+        const added = (await data.commentsToSummarize(person.id)).filter((c) => texts.includes(c.body)).map((c) => c.id);
+        await data.saveSummary(person, added,
+            '(Example) Most comments say the pace is fast. The worked examples are popular.\n\nSuggested action: pause for a minute after each new step.', lastMonday);
+    }
+}
 
 // --- the stand-in for GitHub -----------------------------------------------------
 

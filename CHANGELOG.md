@@ -9,7 +9,7 @@ inspired by [Keep a Changelog](http://keepachangelog.com/).
 
 - **Course portal** at `/portal` (`server/src/portal/`): GitHub sign-in limited to a
   roster, homework upload with receipts and deadlines, personal tutor tokens with a
-  finished install command, anonymous feedback, a staff page, and an admin API with its
+  finished install command, anonymous feedback that staff read as summaries, a staff page, and an admin API with its
   own key. Off unless configured. Existing class tokens, tools, and the dashboard are
   unchanged. The schema change only adds tables and a `kind` column on `tasks`.
 

@@ -7,12 +7,12 @@ import express, { Router, type NextFunction, type Request, type Response } from 
 import { listCourses } from '../db.js';
 import type { PortalConfig } from './config.js';
 import {
-    assignments, classTable, dueFor, extensions, findAssignment, feedback, findSubmission, roster, saveRoster, submissions,
+    assignments, classTable, dueFor, extensions, findAssignment, feedbackBoxes, findSubmission, roster, saveRoster, submissions,
 } from './data.js';
 import { bulkZip, downloadName, sendFile } from './downloads.js';
 import { parseRoster } from './roster.js';
 import { rateLimiter, secretsEqual } from './security.js';
-import { isPast, parseLocal } from './time.js';
+import { isPast } from './time.js';
 
 export function adminRouter(config: PortalConfig): Router {
     const router = Router();
@@ -131,13 +131,9 @@ export function adminRouter(config: PortalConfig): Router {
         }
     });
 
+    // Summaries, counts and signed comments. Anonymous originals are not available here either.
     router.get('/courses/:course/feedback', async (req, res) => {
-        const since = req.query.since;
-        if (since !== undefined && (typeof since !== 'string' || !parseLocal(`${since} 00:00`))) {
-            res.status(400).json({ error: 'invalid_since', message: 'Use since=YYYY-MM-DD.' });
-            return;
-        }
-        res.json(await feedback(req.params.course, null, since));
+        res.json(await feedbackBoxes(req.params.course, null));
     });
 
     router.use((_req, res) => { res.status(404).json({ error: 'not_found' }); });

@@ -24,7 +24,7 @@ process.env.RATE_LIMIT ??= '1000';
 const { createApp } = await import('../app.js');
 const { closePool, getPool, upsertCourse, upsertTask } = await import('../db.js');
 const { SCHEMA_SQL } = await import('../schema.js');
-const { saveHomework, saveRoster, students } = await import('../portal/data.js');
+const { commentsToSummarize, saveHomework, saveRoster, saveSummary, staffOf, students } = await import('../portal/data.js');
 const { parseHomework, readHomeworkFile } = await import('../portal/homework.js');
 const { parseRoster } = await import('../portal/roster.js');
 const { folderStorage } = await import('../portal/storage.js');
@@ -205,7 +205,7 @@ olu-demo,Olu Owner,,owner
 
 beforeEach(async () => {
     app = freshApp();
-    await getPool().query(`truncate feedback, audit_log, exercise_status, turns, submissions, extensions, assignment_exercises,
+    await getPool().query(`truncate feedback, feedback_summaries, audit_log, exercise_status, turns, submissions, extensions, assignment_exercises,
         assignments, personal_tokens, sessions, people, events, tasks, courses restart identity`);
     await upsertCourse(COURSE, CLASS_TOKEN);
     await upsertCourse(SNA, SNA_TOKEN);
@@ -329,56 +329,112 @@ describe('a roster that gets its GitHub usernames later', () => {
 });
 
 describe('feedback', () => {
-    const give = async (from: Browser, to: string, body: string, more = {}) =>
-        from.post(`${C}/feedback`, { to: String(await personId(to)), body, ...more });
+    const give = async (from: Browser, to: string, body: string, named = false) => {
+        const id = await personId(to);
+        return from.post(`${C}/feedback`, { [`for-${id}`]: body, ...(named && { [`named-${id}`]: 'yes' }) });
+    };
+    const page = async (login: string) => (await signIn(login)).text(`${C}/feedback`);
+    const summarizeFor = async (login: string, text: string) => {
+        const person = (await staffOf(COURSE)).find((p) => p.github === login)!;
+        await saveSummary(person, (await commentsToSummarize(person.id)).map((c) => c.id), text, '2027-01-25');
+    };
 
-    it('stores nothing about the author unless they give their name', async () => {
+    it('takes a comment for each person at once and stores nothing about the author', async () => {
         const ada = await signIn('ada-demo');
-        await give(ada, 'olu-demo', 'More <b>examples</b> please');
-        const { rows } = await getPool().query('select person_id, given_on::text from feedback');
-        assert.deepEqual(rows, [{ person_id: null, given_on: '2027-01-25' }]);
+        const [olu, ina] = [await personId('olu-demo'), await personId('ina-demo')];
+        const res = await ada.post(`${C}/feedback`, { [`for-${olu}`]: 'to the owner', [`for-${ina}`]: 'to the instructor' });
+        assert.match(await res.text(), /was sent/);
+        const { rows } = await getPool().query('select recipient_id::int, person_id, body, given_on::text from feedback order by body desc');
+        assert.deepEqual(rows, [
+            { recipient_id: olu, person_id: null, body: 'to the owner', given_on: '2027-01-25' },
+            { recipient_id: ina, person_id: null, body: 'to the instructor', given_on: '2027-01-25' },
+        ]);
         assert.equal((await getPool().query(`select 1 from audit_log where action <> 'import_roster'`)).rowCount, 0);
-
-        await give(ada, 'olu-demo', 'Signed', { named: 'yes' });
-        const page = await (await signIn('olu-demo')).text(`${C}/feedback`);
-        assert.match(page, /from Anonymous<\/div><div class="said">More &lt;b&gt;examples/);
-        assert.match(page, /from Demo, Ada<\/div><div class="said">Signed/);
     });
-    it('reaches the owner always, an instructor only when addressed to them, and no student', async () => {
-        const ada = await signIn('ada-demo');
-        await give(ada, 'olu-demo', 'words for the owner');
-        await give(ada, 'ina-demo', 'words for the instructor');
+    it('shows no one an anonymous original, before or after the summary', async () => {
+        await give(await signIn('ada-demo'), 'olu-demo', 'SECRET-WORDS one');
+        await give(await signIn('bo-demo'), 'ina-demo', 'SECRET-WORDS two');
+        const nobodySees = async () => {
+            for (const login of ['olu-demo', 'ina-demo', 'ada-demo', 'bo-demo']) {
+                const b = await signIn(login);
+                for (const url of ['/feedback', '/feedback?all=1', '/staff', '/staff/manage', '/homework']) {
+                    assert.doesNotMatch(await b.text(C + url), /SECRET-WORDS/, `${login} ${url}`);
+                }
+            }
+            assert.doesNotMatch(await (await admin('/feedback')).text(), /SECRET-WORDS/);
+        };
+        await nobodySees();
+        await summarizeFor('olu-demo', 'A summary');
+        await nobodySees();
+    });
+    it('shows the count at once, even for one comment, and then the summary', async () => {
+        await give(await signIn('ada-demo'), 'olu-demo', 'one');
+        assert.match(await page('olu-demo'), /1 anonymous comment so far\. The summary comes on Monday/);
+        await give(await signIn('bo-demo'), 'olu-demo', 'two');
+        assert.match(await page('olu-demo'), /2 anonymous comments so far/);
 
-        const owner = await (await signIn('olu-demo')).text(`${C}/feedback`);
-        assert.match(owner, /words for the owner/);
-        assert.match(owner, /words for the instructor/);
+        await summarizeFor('olu-demo', 'Both want <b>more</b> examples.');
+        const after = await page('olu-demo');
+        assert.match(after, /Summary of 2027-01-25 · 2 anonymous comments[\s\S]*Both want &lt;b&gt;more/);
+        assert.doesNotMatch(after, /so far/);
+        assert.equal((await getPool().query('select 1 from feedback')).rowCount, 0);
+    });
+    it('deletes only the comments a summary covers, and never summarizes them twice', async () => {
+        const ada = await signIn('ada-demo');
+        await give(ada, 'olu-demo', 'first');
+        const person = (await staffOf(COURSE)).find((p) => p.github === 'olu-demo')!;
+        const ids = (await commentsToSummarize(person.id)).map((c) => c.id);
+        await give(ada, 'olu-demo', 'arrived meanwhile');
+        await give(ada, 'olu-demo', 'signed one', true);
+        await saveSummary(person, ids, 'S', '2027-01-25');
+        await assert.rejects(saveSummary(person, ids, 'S again', '2027-01-25'), /already summarized/);
+        assert.deepEqual((await commentsToSummarize(person.id)).map((c) => c.body), ['arrived meanwhile']);
+        const text = await page('olu-demo');
+        assert.match(text, /from Demo, Ada<\/div>\s*<div class="said">signed one/);
+        assert.doesNotMatch(text, /S again/);
+    });
+    it('keeps the owner\'s feedback from the instructor: summary, count and signed comments', async () => {
+        const ada = await signIn('ada-demo');
+        await give(ada, 'olu-demo', 'x');
+        await summarizeFor('olu-demo', 'OWNER-SUMMARY');
+        await give(ada, 'ina-demo', 'y');
+        await summarizeFor('ina-demo', 'INSTRUCTOR-SUMMARY');
+        await give(ada, 'olu-demo', 'z');
+        await give(ada, 'olu-demo', 'OWNER-SIGNED', true);
+
+        const owner = await page('olu-demo');
+        for (const text of [/OWNER-SUMMARY/, /INSTRUCTOR-SUMMARY/, /OWNER-SIGNED/, /For Ina Structor/]) assert.match(owner, text);
 
         const ina = await signIn('ina-demo');
         for (const url of ['/feedback', `/feedback?to=${await personId('olu-demo')}`, `/feedback?recipient_id=${await personId('olu-demo')}`]) {
-            const page = await ina.text(C + url);
-            assert.match(page, /words for the instructor/);
-            assert.doesNotMatch(page, /words for the owner/);
+            const text = await ina.text(C + url);
+            assert.match(text, /INSTRUCTOR-SUMMARY/);
+            assert.doesNotMatch(text, /OWNER|For Olu|so far/);
         }
         assert.equal((await ina.get(`/api/admin/courses/${COURSE}/feedback`)).status, 401);
-        assert.doesNotMatch(await (await signIn('bo-demo')).text(`${C}/feedback`), /words for/);
+        assert.doesNotMatch(await page('bo-demo'), /SUMMARY|SIGNED/);
     });
-    it('tells students who can read it', async () => {
-        const page = await (await signIn('ada-demo')).text(`${C}/feedback`);
-        assert.match(page, /Only Olu Owner can read it/);
-        assert.match(page, /Ina Structor and Olu Owner can read it/);
+    it('tells students who reads it and that it is summarized', async () => {
+        const text = await page('ada-demo');
+        assert.match(text, /For Olu Owner[\s\S]*Only Olu Owner reads this/);
+        assert.match(text, /For Ina Structor[\s\S]*Ina Structor and Olu Owner read this/);
+        assert.match(text, /Claude, an AI model, summarizes them/);
     });
-    it('goes only to staff of this course, and needs text', async () => {
+    it('goes only to staff of this course, needs text, and keeps what was typed', async () => {
         const ada = await signIn('ada-demo');
         assert.equal((await give(ada, 'bo-demo', 'hello')).status, 400);
-        assert.equal((await ada.post(`${C}/feedback`, { body: 'hello' })).status, 400);
         assert.equal((await give(ada, 'olu-demo', '  ')).status, 400);
+        const long = await give(ada, 'olu-demo', 'long'.repeat(1001), true);
+        assert.equal(long.status, 400);
+        assert.match(await long.text(), /longlong[\s\S]*checked/);
         assert.equal((await getPool().query('select 1 from feedback')).rowCount, 0);
     });
-    it('is available through the admin key, by date', async () => {
+    it('is available through the admin key as counts, summaries and signed comments', async () => {
         await give(await signIn('ada-demo'), 'ina-demo', 'hi');
-        assert.deepEqual(await (await admin('/feedback?since=2027-01-25')).json(), [{ given_on: '2027-01-25', body: 'hi', recipient: 'Ina Structor', name: null }]);
-        assert.deepEqual(await (await admin('/feedback?since=2027-01-26')).json(), []);
-        assert.equal((await admin('/feedback?since=monday')).status, 400);
+        assert.deepEqual(await (await admin('/feedback')).json(), [
+            { recipient: { id: await personId('olu-demo'), name: 'Olu Owner' }, waiting: 0, summaries: [], signed: [] },
+            { recipient: { id: await personId('ina-demo'), name: 'Ina Structor' }, waiting: 1, summaries: [], signed: [] },
+        ]);
     });
 });
 
