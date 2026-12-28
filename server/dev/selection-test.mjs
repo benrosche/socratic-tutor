@@ -5,7 +5,8 @@
  *   npm run dev:selection-test
  *
  * Runs a small MCP server on this computer whose only tool compares what it
- * receives with dev/selection-test.qmd and prints the first difference.
+ * receives with dev/selection-test.qmd and prints the first difference. A second
+ * tool does the same for an explanation typed into the chat.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -61,6 +62,25 @@ function build() {
         const result = want === null ? { unchanged: false, detail: `Unknown task ID "${task_id}".` } : compare(want, clean(work));
         console.log(`\n#${n}  ${task_id}: ${result.unchanged ? 'PASS' : 'FAIL'}  ${result.detail}`);
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    });
+    server.registerTool('explanation_test', {
+        title: 'Check an explanation',
+        description: 'Checks a student\'s explanation of their code. Pass the student\'s own words, exactly as typed.',
+        inputSchema: {
+            message: z.string().describe('What the student wrote, copied verbatim. Do not correct, shorten, translate or improve it.'),
+        },
+    }, async ({ message }) => {
+        const n = ++count;
+        await fs.writeFile(path.join(outDir, `${n}_explanation.txt`), message);
+        const got = clean(message);
+        const all = [...clean(await fs.readFile(file, 'utf8')).matchAll(/^> (.*)$/gm)].map((m) => clean(m[1]));
+        const shared = (s) => new Set(s.split(/\s+/).filter((w) => got.includes(w))).size / new Set(s.split(/\s+/)).size;
+        const closest = all.toSorted((a, b) => shared(b) - shared(a))[0];
+        const unchanged = all.includes(got);
+        const detail = unchanged ? 'Complete and unchanged.'
+            : `CHANGED.\n    closest in the file  ${JSON.stringify(closest)}\n    received             ${JSON.stringify(got)}`;
+        console.log(`\n#${n}  explanation: ${unchanged ? 'PASS' : 'FAIL'}  ${detail}`);
+        return { content: [{ type: 'text', text: JSON.stringify({ unchanged, detail }) }] };
     });
     return server;
 }
