@@ -4,7 +4,7 @@
  * another course by accident.
  */
 import type pg from 'pg';
-import { getPool, hashToken } from '../db.js';
+import { getPool, hashToken, tutorAccess, type TutorAccess } from '../db.js';
 import type { Account } from './identity.js';
 import { sameWork, type ParsedExercise } from './homework.js';
 import { randomToken, sha256 } from './security.js';
@@ -159,9 +159,9 @@ export async function hasClass(course: string): Promise<boolean> {
 export async function createCourse(actor: Membership, githubId: number, course: string, title: string): Promise<boolean> {
     return transaction(async (db) => {
         // Every course needs a class token. Students here get personal ones, so nobody is
-        // shown this one; `npm run add-course` issues another if it is ever needed.
+        // shown this one, and it is refused until an owner allows class tokens.
         const { rowCount } = await db.query(
-            'insert into courses (course, token_hash, title) values ($1, $2, $3) on conflict do nothing',
+            'insert into courses (course, token_hash, title, personal_only) values ($1, $2, $3, true) on conflict do nothing',
             [course, hashToken(randomToken()), title]
         );
         if (!rowCount) return false;
@@ -251,6 +251,24 @@ export async function personForToken(token: string): Promise<Person | null> {
 export async function revokeToken(actor: Person, person: Person): Promise<void> {
     await getPool().query('delete from personal_tokens where person_id = $1', [person.id]);
     await audit(getPool(), { course: person.course, actor, action: 'revoke_token', person });
+}
+
+// --- TUTOR ACCESS --------------------------------------------------------------
+
+export async function saveTutorAccess(actor: Person, to: TutorAccess): Promise<void> {
+    const from = await tutorAccess(actor.course);
+    await transaction(async (db) => {
+        await db.query('update courses set personal_only = $2, daily_exercises = $3 where course = $1',
+            [actor.course, to.personalOnly, to.dailyExercises]);
+        await audit(db, { course: actor.course, actor, action: 'tutor_access', detail: { from, to } });
+    });
+}
+
+/** Who reached the daily limit of lab exercises, and when, latest first. */
+export async function limitHits(course: string): Promise<{ student: string; limit: number; at: Date }[]> {
+    return many(
+        `select detail ->> 'student' as student, (detail ->> 'limit')::int as "limit", at
+         from audit_log where course = $1 and action = 'tutor_limit' order by at desc limit 50`, [course]);
 }
 
 // --- ROSTER ----------------------------------------------------------------------

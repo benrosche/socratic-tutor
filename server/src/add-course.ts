@@ -12,7 +12,7 @@
  * course's lab repo, or hand it to students, before closing the terminal.
  */
 import crypto from 'node:crypto';
-import { closePool, listCourses, upsertCourse } from './db.js';
+import { closePool, listCourses, tutorAccess, upsertCourse } from './db.js';
 
 function generateToken(course: string): string {
     // Prefixed so an instructor running several classes can tell tokens apart at
@@ -53,6 +53,10 @@ async function main(): Promise<void> {
     }
 
     await upsertCourse(course, token);
+    if ((await tutorAccess(course)).personalOnly) {
+        console.log(`\n"${course}" accepts personal tokens only, so the class token below is refused until an owner`);
+        console.log('allows it in the portal, under Manage > Tutor access.');
+    }
 
     console.log(`\nCourse "${course}" is ready.\n`);
     console.log(`  Class token:  ${token}\n`);

@@ -7,6 +7,11 @@ inspired by [Keep a Changelog](http://keepachangelog.com/).
 
 ### Added
 
+- **Tutor access** per course: refuse the shared class token, and limit how many different
+  lab exercises a student can look up per day (default 12, for every course). Reaching the
+  limit is shown on the Tutor page. The limit holds against parallel requests. Courses
+  added in the portal accept personal tokens only.
+
 - **Course portal** at `/portal` (`server/src/portal/`): GitHub sign-in limited to a
   roster, homework upload with receipts and deadlines, personal tutor tokens with a
   finished install command, anonymous feedback that staff read as summaries, a staff page with an exercise editor, the tutor dashboard, several courses with a role in each, and an admin API with its

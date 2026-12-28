@@ -3,12 +3,13 @@ import crypto from 'node:crypto';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { tutorActivity } from '../dashboard.js';
+import { tutorAccess } from '../db.js';
 import { normalizeStudent } from '../usernames.js';
 import { TRIES } from './checks.js';
 import type { PortalConfig } from './config.js';
 import {
     addExercise, assignments, checkUsage, claimRosterEntries, classTable, conversation, createCourse, createSession, deleteSession, dueFor, editExercise, ExerciseProblem, exercises, exerciseStates,
-    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, hasClass, issueToken, landingCourse, limitsOf, markOpened, nextTaskId, peopleForAccount, renameCourse, revokeToken,
+    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, hasClass, issueToken, limitHits, saveTutorAccess, landingCourse, limitsOf, markOpened, nextTaskId, peopleForAccount, renameCourse, revokeToken,
     roster, saveFeedback, saveLimits, saveReply, sessionAccount, setArchived, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo, withSolution,
     type Assignment, type Exercise, type ExerciseState, type Limits, type Membership, type Person, type Summary, type Turn,
 } from './data.js';
@@ -288,7 +289,7 @@ export function portalRouter(config: PortalConfig): Router {
     const send = (res: PortalResponse, active: string, title: string, body: Html, opts: { status?: number } = {}): void => {
         const { me, mine, classroom } = res.locals;
         // For staff, the pages reached through Manage keep Manage highlighted.
-        if (isStaff(me) && ['people', 'homework', 'setup', 'exercises', 'usage'].includes(active)) active = 'manage';
+        if (isStaff(me) && ['people', 'homework', 'setup', 'exercises', 'access', 'usage'].includes(active)) active = 'manage';
         const link = (key: string, path: string, label: string) =>
             html`<a class="${active === key ? 'on' : ''}" href="${home(me)}${path}">${label}</a>`;
         // A course that only runs the tutor has no use for Home and Feedback.
@@ -725,6 +726,8 @@ install_tutor(
         send(res, 'manage', 'Manage', html`<h1>Manage</h1>
             ${me.role === 'owner' && card('/staff/people', 'People',
                 'Who is in the course, their role, and whether they have signed in and set up the tutor.')}
+            ${me.role === 'owner' && card('/staff/access', 'Tutor access',
+                'Whether the shared class token still works, and how many exercises a student can look up in a day.')}
             ${classroom && card('/staff/exercises', 'Exercises', 'Add, edit, or delete the exercises of a homework.')}
             ${classroom && checker && me.role === 'owner' && card('/staff/usage', 'Claude usage',
                 'How many answers Claude checked for each student, what that cost, and the daily limits.')}
@@ -778,6 +781,36 @@ install_tutor(
         res.redirect(303, `${home(me)}/staff/usage`);
     });
 
+    const showAccess = async (res: PortalResponse, problem?: string): Promise<void> => {
+        const { me } = res.locals;
+        const access = await tutorAccess(me.course);
+        send(res, 'access', 'Tutor access', html`<h1>Tutor access</h1>
+            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
+            <form method="post" action="${home(me)}/staff/access">
+                <label class="choice"><input type="checkbox" name="personalOnly" value="yes" ${access.personalOnly && html`checked`}>
+                    <span>Accept personal tokens only. The shared class token stops working at once.</span></label>
+                <p><label for="dailyExercises">Different lab exercises per student and day</label>
+                    <input type="number" id="dailyExercises" name="dailyExercises" min="1" max="200" value="${access.dailyExercises}" required></p>
+                <p class="muted">Every lookup sends the solution of that exercise to the student’s computer, where the tutor uses it.
+                    Set the limit at least as high as your longest lab. Asking again about the same exercise does not count.
+                    Homework does not count either, because its solutions stay here.</p>
+                <button>Save</button></form>`, { status: problem ? 400 : 200 });
+    };
+
+    course.get('/staff/access', owner, async (_req, res: PortalResponse) => showAccess(res));
+
+    course.post('/staff/access', owner, async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const typed = field(req, 'dailyExercises').trim();
+        const dailyExercises = /^\d{1,3}$/.test(typed) ? Number(typed) : 0;
+        if (dailyExercises < 1 || dailyExercises > 200) {
+            await showAccess(res, 'The number of exercises must be from 1 to 200. Nothing was changed.');
+            return;
+        }
+        await saveTutorAccess(me, { personalOnly: field(req, 'personalOnly') === 'yes', dailyExercises });
+        res.redirect(303, `${home(me)}/staff/access`);
+    });
+
     course.get('/staff/people', owner, async (_req, res: PortalResponse) => {
         const { me } = res.locals;
         const list = await roster(me.course);
@@ -796,6 +829,7 @@ install_tutor(
     course.get('/staff/tutor', staff, async (_req, res: PortalResponse) => {
         const { me } = res.locals;
         const t = await tutorActivity(me.course, (d) => toLocalInput(d).slice(0, 10));
+        const hits = await limitHits(me.course);
         const names = new Map((await roster(me.course)).map((p) => [p.github, displayName(p)]));
         const who = (github: string): string => names.get(github) ?? github;
 
@@ -805,6 +839,9 @@ install_tutor(
         const named = (id: string, title: string | null): string => (title ? `${title} (${id})` : id);
 
         send(res, 'tutor', 'Tutor', html`<h1>What students ask the tutor</h1>
+            ${hits.length > 0 && html`<h2>Reached the daily limit</h2>
+                <p class="muted">These students tried to look up more different exercises in a day than the limit allows. It can be a long evening of work, or someone collecting solutions.</p>
+                <table>${hits.map((h) => html`<tr><td>${who(h.student)}</td><td>${formatTime(h.at)}</td><td>limit ${h.limit}</td></tr>`)}</table>`}
             ${t.events.length === 0 ? html`<p class="muted">No questions yet.</p>` : html`
             <p>${t.events.length} questions from ${t.students.size} students about ${t.perTask.size} exercises.</p>
             ${part('Most questions', 'Exercises that students ask about most.',

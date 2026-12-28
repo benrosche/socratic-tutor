@@ -874,6 +874,100 @@ describe('staff', () => {
     });
 });
 
+describe('tutor access', () => {
+    const LABS = Array.from({ length: 15 }, (_, i) => `lab-${i + 1}`);
+    const ask = (token: string, id: string, student?: string) => tool(token, 'get_task_context', { task_id: id }, student);
+    const access = (b: Browser, form: Record<string, string>) => b.post(`${C}/staff/access`, form);
+
+    beforeEach(async () => {
+        for (const taskId of LABS) await upsertTask({ course: COURSE, taskId, notebook: 'lab', title: 'T', solution: `answer to ${taskId}` });
+    });
+
+    it('can refuse the class token of one course, while personal tokens and other courses go on', async () => {
+        const owner = await signIn('olu-demo');
+        const token = await newToken(await signIn('ada-demo'));
+        assert.equal((await ask(CLASS_TOKEN, 'lab-1', 'anyone')).status, 200);
+        assert.equal((await access(owner, { personalOnly: 'yes', dailyExercises: '12' })).status, 303);
+
+        const refused = await ask(CLASS_TOKEN, 'lab-1', 'anyone');
+        assert.equal(refused.status, 401);
+        assert.equal(refused.payload.error, 'personal_token_required');
+        assert.match(refused.payload.message, /portal/);
+        assert.equal((await ask(token, 'lab-1')).payload.reference_solution, 'answer to lab-1');
+        assert.equal((await tool(SNA_TOKEN, 'check_connection', {}, 'sna-kid')).status, 200);
+
+        await access(owner, { dailyExercises: '12' });
+        assert.equal((await ask(CLASS_TOKEN, 'lab-1', 'anyone')).status, 200);
+    });
+    it('is on from the start for a course added in the portal', async () => {
+        const owner = await signIn('olu-demo');
+        await owner.post('/portal/courses', { name: 'New', id: 'new-course' });
+        const { rows } = await getPool().query(`select personal_only from courses where course = 'new-course'`);
+        assert.equal(rows[0].personal_only, true);
+    });
+    it('stops at the daily number of different exercises, but not for repeats or other students', async () => {
+        const token = await newToken(await signIn('ada-demo'));
+        for (const id of LABS.slice(0, 12)) assert.equal((await ask(token, id)).payload.level, 1);
+        const refused = await ask(token, 'lab-13');
+        assert.equal(refused.payload.error, 'daily_limit');
+        assert.doesNotMatch(JSON.stringify(refused.payload), /answer to/);
+        assert.equal((await ask(token, 'lab-1')).payload.level, 2);
+        assert.equal((await ask(await newToken(await signIn('bo-demo')), 'lab-13')).payload.level, 1);
+
+        await getPool().query(`update events set ts = ts - interval '1 day' where student = 'ada-demo'`);
+        assert.equal((await ask(token, 'lab-13')).payload.level, 1);
+    });
+    it('holds when everything is asked at once', async () => {
+        const token = await newToken(await signIn('ada-demo'));
+        const all = await Promise.all(LABS.map((id) => ask(token, id)));
+        assert.equal(all.filter((r) => r.payload.reference_solution).length, 12);
+        assert.equal(all.filter((r) => r.payload.error === 'daily_limit').length, 3);
+        const { rowCount } = await getPool().query(`select 1 from audit_log where action = 'tutor_limit'`);
+        assert.equal(rowCount, 1);
+    });
+    it('does not count homework', async () => {
+        const token = await newToken(await signIn('ada-demo'));
+        await upsertTask({ course: COURSE, taskId: 'x_homework-1', notebook: 'x_homework', title: 'T', solution: 'S', kind: 'homework' });
+        await access(await signIn('olu-demo'), { dailyExercises: '1' });
+        assert.equal((await ask(token, 'x_homework-1')).payload.error, 'homework_task');
+        assert.equal((await ask(token, 'lab-1')).payload.level, 1);
+        assert.equal((await ask(token, 'x_homework-1')).payload.error, 'homework_task');
+        assert.equal((await ask(token, 'lab-2')).payload.error, 'daily_limit');
+    });
+    it('shows staff who reached the limit, by name', async () => {
+        const ina = await signIn('ina-demo');
+        assert.doesNotMatch(await ina.text(`${C}/staff/tutor`), /Reached the daily limit/);
+        await access(await signIn('olu-demo'), { dailyExercises: '1' });
+        const token = await newToken(await signIn('ada-demo'));
+        await ask(token, 'lab-1');
+        await ask(token, 'lab-2');
+        await ask(token, 'lab-3');
+        const page = await ina.text(`${C}/staff/tutor`);
+        assert.match(page, /Reached the daily limit/);
+        assert.equal(page.match(/limit 1</g)?.length, 1);
+        assert.match(page, /Demo, Ada/);
+    });
+    it('is for owners only, and refuses numbers that make no sense', async () => {
+        for (const login of ['ada-demo', 'ina-demo']) {
+            const b = await signIn(login);
+            assert.equal((await b.get(`${C}/staff/access`)).status, 404);
+            assert.equal((await access(b, { dailyExercises: '200' })).status, 404);
+        }
+        const owner = await signIn('olu-demo');
+        for (const n of ['0', '201', '-1', 'x', '']) assert.equal((await access(owner, { personalOnly: 'yes', dailyExercises: n })).status, 400);
+        assert.equal((await ask(CLASS_TOKEN, 'lab-1', 'anyone')).status, 200);
+        assert.match(await owner.text(`${C}/staff/access`), /value="12"/);
+    });
+    it('keeps the tutor running before the migration', async () => {
+        await getPool().query('alter table courses drop column personal_only, drop column daily_exercises');
+        try {
+            assert.equal((await ask(CLASS_TOKEN, 'lab-1', 'anyone')).payload.level, 1);
+        } finally {
+            await getPool().query(SCHEMA_SQL);
+        }
+    });
+});
+
 describe('personal tutor tokens', () => {
     it('are shown once, inside the finished command, and stored only hashed', async () => {
         const ada = await signIn('ada-demo');

@@ -472,10 +472,22 @@ to courses" at the top left leads to a person's other courses. There, an owner c
 and rename, archive, or restore them with "Edit". Archiving only moves a course in the portal's lists: its
 tokens, the tutor, and `/dashboard` keep working, and it can be restored.
 
-A course added there has a class token nobody has seen. Students get personal tokens from
-the portal. If you need a class token anyway, `npm run add-course -- <course>` issues one.
+A course added there accepts personal tokens only, which students get from the portal. If you
+need a class token anyway, allow it under Manage > Tutor access, then issue one with
+`npm run add-course -- <course>`.
 A course made with `npm run add-course` appears in the portal once its roster names you as
 `owner`; sign in again afterwards. Without students or homework it shows only Tutor and Manage.
+
+### Tutor access
+
+Under Manage > Tutor access, an owner sets two things for a course:
+
+- **Personal tokens only.** The shared class token is refused with a pointer to the portal.
+  Anyone holding a class token can claim any username, so nothing can be traced or limited.
+- **Different lab exercises per student and day**, 12 unless changed. A lookup sends the
+  reference solution of a lab exercise to the student's computer, so this is what bounds how
+  many one person can collect. Repeat questions about the same exercise do not count. Set it
+  at least as high as the longest lab. Whoever goes over it is listed on the Tutor page.
 
 ### Admin API
 

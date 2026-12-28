@@ -60,12 +60,31 @@ export function hashToken(token: string): string {
  * Resolves a bearer token to a course. This is the whole multi-course access
  * model: the token decides which course's content the request can reach.
  */
-export async function courseForToken(token: string): Promise<string | null> {
-    const { rows } = await getPool().query<{ course: string }>(
-        'select course from courses where token_hash = $1 and active',
+export async function courseForToken(token: string): Promise<{ course: string; personalOnly: boolean } | null> {
+    const { rows } = await getPool().query<{ course: string; personal_only: boolean }>(
+        // Through to_jsonb for the same reason as in getTask.
+        `select course, coalesce((to_jsonb(c) ->> 'personal_only')::boolean, false) as personal_only
+         from courses c where token_hash = $1 and active`,
         [hashToken(token)]
     );
-    return rows[0]?.course ?? null;
+    return rows[0] ? { course: rows[0].course, personalOnly: rows[0].personal_only } : null;
+}
+
+export interface TutorAccess {
+    /** The shared class token is refused. */
+    personalOnly: boolean;
+    /** Different lab exercises one person can look up per day. */
+    dailyExercises: number;
+}
+
+export async function tutorAccess(course: string): Promise<TutorAccess> {
+    const { rows } = await getPool().query<{ personal_only: boolean; daily: number }>(
+        `select coalesce((to_jsonb(c) ->> 'personal_only')::boolean, false) as personal_only,
+                coalesce((to_jsonb(c) ->> 'daily_exercises')::int, 12) as daily
+         from courses c where course = $1`,
+        [course]
+    );
+    return { personalOnly: rows[0]?.personal_only ?? false, dailyExercises: rows[0]?.daily ?? 12 };
 }
 
 export async function upsertCourse(course: string, token: string): Promise<void> {
@@ -205,4 +224,62 @@ export async function logEvent(e: {
         'insert into events (course, student, task_id, level, question, found) values ($1, $2, $3, $4, $5, $6)',
         [e.course, e.student, e.taskId, e.level, e.question, e.found]
     );
+}
+
+/**
+ * Logs a lab lookup and returns its escalation level, or null if it would be one exercise
+ * more than the daily limit. An exercise already looked up today is always allowed.
+ *
+ * Counting and logging happen under one lock per student. Otherwise a script sending
+ * all its requests at once would have every one counted before any was logged.
+ */
+export async function claimLookup(e: {
+    course: string;
+    student: string;
+    personId?: number;
+    taskId: string;
+    question: string | null;
+    dailyExercises: number;
+    dayStart: Date;
+}): Promise<number | null> {
+    const db = await getPool().connect();
+    try {
+        await db.query('begin');
+        await db.query('select pg_advisory_xact_lock(hashtextextended($1, 0))', [`tutor ${e.course} ${e.student}`]);
+        const { rows: [seen] } = await db.query<{ others: number; again: boolean }>(
+            // Joined to tasks so that homework, whose solution is never sent, does not count.
+            `select count(distinct e.task_id) filter (where e.task_id <> $3)::int as others,
+                    coalesce(bool_or(e.task_id = $3), false) as again
+             from events e join tasks t on t.course = e.course and t.task_id = e.task_id
+             where e.course = $1 and e.student = $2 and e.found and e.ts >= $4
+               and coalesce(to_jsonb(t) ->> 'kind', 'lab') <> 'homework'`,
+            [e.course, e.student, e.taskId, e.dayStart]
+        );
+        if (!seen.again && seen.others >= e.dailyExercises) {
+            // Once per person and day, for the staff's Tutor page.
+            await db.query(
+                `insert into audit_log (course, action, person_id, detail)
+                 select $1, 'tutor_limit', $2, jsonb_build_object('student', $3::text, 'limit', $4::int)
+                 where not exists (select 1 from audit_log
+                                   where course = $1 and action = 'tutor_limit' and at >= $5 and detail ->> 'student' = $3::text)`,
+                [e.course, e.personId ?? null, e.student, e.dailyExercises, e.dayStart]
+            );
+            await db.query('commit');
+            return null;
+        }
+        const { rows: [event] } = await db.query<{ level: number }>(
+            `insert into events (course, student, task_id, level, question, found)
+             select $1, $2, $3, count(*) + 1, $4, true from events
+             where course = $1 and student = $2 and task_id = $3 and found
+             returning level`,
+            [e.course, e.student, e.taskId, e.question]
+        );
+        await db.query('commit');
+        return event.level;
+    } catch (err) {
+        await db.query('rollback').catch(() => {});
+        throw err;
+    } finally {
+        db.release();
+    }
 }

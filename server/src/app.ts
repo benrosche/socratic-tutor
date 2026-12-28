@@ -117,7 +117,15 @@ export function createApp(portal: PortalConfig = portalFromEnv()): Express {
 
         let course: string | null;
         try {
-            course = await courseForToken(match[1]);
+            const shared = await courseForToken(match[1]);
+            if (shared?.personalOnly) {
+                res.status(401).json({
+                    error: 'personal_token_required',
+                    message: 'This course no longer uses a class token. Sign in to the course portal, open "Tutor setup", and run the install command it gives you.',
+                });
+                return;
+            }
+            course = shared?.course ?? null;
 
             // Not a class token: maybe a personal one from the portal. It already
             // says who the student is, so X-Tutor-Student is ignored.

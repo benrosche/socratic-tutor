@@ -234,6 +234,12 @@ create index if not exists claude_calls_course_at_idx on claude_calls (course, a
 -- Limits an owner changed, as {perStudent, perCourse, answerLength, replyLength}.
 alter table courses add column if not exists homework_limits jsonb;
 
+-- Who may use the tutor, and how much of the course one person can look up in a day.
+-- With personal_only the shared class token is refused. The limit counts different lab
+-- exercises, not questions, because each lookup sends a solution to the student's computer.
+alter table courses add column if not exists personal_only boolean not null default false;
+alter table courses add column if not exists daily_exercises integer not null default 12;
+
 -- A session belongs to a GitHub account, not to a person row: the roster is
 -- checked again on every request, so removing someone takes effect at once.
 create table if not exists sessions (

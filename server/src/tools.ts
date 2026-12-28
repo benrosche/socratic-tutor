@@ -1,13 +1,16 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { homeworkTaskIds } from './portal/data.js';
+import { startOfDay } from './portal/time.js';
 import {
+    claimLookup,
     countPriorAsks,
     countRecentRequests,
     getTask,
     logEvent,
     suggestTasks,
     taskStats,
+    tutorAccess,
 } from './db.js';
 
 export const SERVER_VERSION = '0.2.0';
@@ -182,8 +185,22 @@ export function buildServer(ctx: RequestContext): McpServer {
                 );
             }
 
-            const level = (await countPriorAsks(ctx.course, ctx.student, taskId)) + 1;
-            await logEvent({ course: ctx.course, student: ctx.student, taskId, level, question: q, found: true });
+            const { dailyExercises } = await tutorAccess(ctx.course);
+            const level = await claimLookup({
+                course: ctx.course, student: ctx.student, personId: ctx.personId, taskId, question: q,
+                dailyExercises, dayStart: startOfDay(new Date()),
+            });
+            if (level === null) {
+                return textResult(
+                    {
+                        error: 'daily_limit',
+                        task_id: taskId,
+                        message:
+                            `The student has already asked about ${dailyExercises} different exercises today, which is the daily limit. The reference for this one is available again tomorrow, and exercises they already asked about today still work. Say this in one sentence, then help from their own code alone.`,
+                    },
+                    true
+                );
+            }
 
             return textResult({
                 task_id: task.task_id,
