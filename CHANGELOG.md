@@ -15,8 +15,9 @@ inspired by [Keep a Changelog](http://keepachangelog.com/).
 
 - **Claude checks homework** (`server/src/portal/checks.ts`, `claude.ts`): a hint for a
   wrong answer, one question about a right one, acceptance after a reasonable reply, and
-  staff decide after three tries. Off without `ANTHROPIC_API_KEY`. The schema change adds
-  columns to `turns` and `exercise_status` and the table `claude_calls`.
+  staff decide after three tries. Daily limits per student and course, with usage and cost
+  under Manage. Off without `ANTHROPIC_API_KEY`. The schema change adds columns to `turns`,
+  `exercise_status`, and `courses`, and the table `claude_calls`.
 
 - **Homework solutions stay on the server.** `get_task_context` refuses tasks of kind
   `homework`, which the loader sets for notebooks named `*_homework`.

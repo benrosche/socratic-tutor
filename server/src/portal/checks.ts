@@ -6,16 +6,14 @@
  * down, or the server restarts, the mark stays and the turn is tried again, so no
  * answer is ever lost.
  */
-import { getPool, getTask } from '../db.js';
+import { getPool } from '../db.js';
 import { ClaudeUnavailable, UnusableAnswer, type Judge, type Judgment, type Usage } from './claude.js';
-import { transaction, type Status } from './data.js';
-import { nextMidnight, startOfDay } from './time.js';
+import { limitsOf, transaction, type Status } from './data.js';
+import { sameWork } from './homework.js';
+import { isPast, nextMidnight, startOfDay } from './time.js';
 
 /** Wrong uploads, or replies that miss the question, before an exercise goes to staff. */
 export const TRIES = 3;
-export const MAX_REPLY = 2000;
-/** Far above any real answer. Keeps a pasted data set from being sent and paid for. */
-const MAX_WORK = 12_000;
 
 const MINUTE = 60_000;
 /** Longer than a call can take, so a check is only repeated when its server is gone. */
@@ -61,8 +59,10 @@ interface Turn {
     source: 'upload' | 'tutor';
     work: string;
     message: string | null;
-    judgment: string | null;
+    judgment: Outcome['judgment'] | null;
     reply: string | null;
+    note: string | null;
+    created_at: Date;
 }
 
 /** What a finished check does to the exercise. */
@@ -70,6 +70,8 @@ interface Outcome {
     judgment: 'question' | 'hint' | 'blank' | 'accepted' | 'retry' | 'staff';
     reply: string | null;
     note: string;
+    /** Known from an earlier upload of the same answer, so it is not another try. */
+    known?: boolean;
 }
 
 const NEUTRAL = {
@@ -142,16 +144,33 @@ async function delay(job: Job, reason: 'claude' | 'limit' | 'solution', until: D
 
 async function logCall(job: Job, usage: Usage, at: Date): Promise<void> {
     await getPool().query(
-        `insert into claude_calls (course, person_id, turn_id, model, input_tokens, cached_tokens, output_tokens, at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [job.course, job.person_id, job.id, usage.model, usage.input, usage.cached, usage.output, at]
+        `insert into claude_calls (course, person_id, turn_id, model, input_tokens, cached_tokens, output_tokens, dollars, at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [job.course, job.person_id, job.id, usage.model, usage.input, usage.cached, usage.output, usage.dollars, at]
     );
 }
 
-async function callsToday(job: Job, at: Date): Promise<number> {
-    const { rows } = await getPool().query<{ n: number }>(
-        'select count(*)::int as n from claude_calls where person_id = $1 and at >= $2', [job.person_id, startOfDay(at)]);
-    return rows[0].n;
+async function callsToday(job: Job, at: Date): Promise<{ student: number; course: number }> {
+    const { rows } = await getPool().query<{ student: number; course: number }>(
+        `select count(*) filter (where person_id = $2)::int as student, count(*)::int as course
+         from claude_calls where course = $1 and at >= $3`, [job.course, job.person_id, startOfDay(at)]);
+    return rows[0];
+}
+
+/** The solution, and since when it is loaded. */
+async function solutionFor(job: Job): Promise<{ solution: string; updated_at: Date } | undefined> {
+    const { rows } = await getPool().query<{ solution: string; updated_at: Date }>(
+        `select solution, updated_at from tasks where course = $1 and task_id = $2 and solution <> ''`, [job.course, job.task_id]);
+    return rows[0];
+}
+
+/** After closing, the student can neither answer a question nor try again, so staff decide. */
+function afterClosing(o: Outcome): Outcome {
+    const why = o.judgment === 'question' ? 'The answer looks right, but the homework closed before Claude could ask about it.'
+        : o.judgment === 'hint' ? 'The answer looks wrong, but the homework closed before the student could try again.'
+        : o.judgment === 'retry' ? 'The reply misses the question, but the homework closed before the student could try again.'
+        : null;
+    return why ? { judgment: 'staff', reply: NEUTRAL.staff, note: `${why} ${o.note}` } : o;
 }
 
 async function apply(job: Job, o: Outcome, at: Date): Promise<void> {
@@ -174,7 +193,7 @@ async function apply(job: Job, o: Outcome, at: Date): Promise<void> {
         if (o.judgment === 'accepted') status = 'accepted';
         if (o.judgment === 'blank') [status, result] = ['open', 'hint'];
         if (o.judgment === 'hint') {
-            attempts++;
+            if (!o.known) attempts++;
             [status, result] = attempts >= TRIES ? ['submitted', 'staff'] : ['open', 'hint'];
         }
         if (o.judgment === 'retry') {
@@ -194,8 +213,10 @@ async function apply(job: Job, o: Outcome, at: Date): Promise<void> {
     });
 }
 
-export function createChecker(options: { judge: Judge; now?: () => Date; dailyLimit?: number }): Checker {
-    const { judge, now = () => new Date(), dailyLimit = 40 } = options;
+export function createChecker(options: { judge: Judge; now?: () => Date }): Checker {
+    const { judge, now = () => new Date() } = options;
+    /** Calls under way, which are not in the database yet but count for the limits. */
+    const calling = new Set<Job>();
 
     async function check(job: Job): Promise<void> {
         const at = now();
@@ -209,27 +230,40 @@ export function createChecker(options: { judge: Judge; now?: () => Date; dailyLi
             else await delay(job, reason, until);
         };
 
-        const solution = (await getTask(job.course, job.task_id))?.solution;
-        if (!solution) return wait('solution', new Date(at.getTime() + RETRY_UNAVAILABLE));
+        const task = await solutionFor(job);
+        if (!task) return wait('solution', new Date(at.getTime() + RETRY_UNAVAILABLE));
 
         const { rows: turns } = await getPool().query<Turn>(
-            `select id::int, source, work, message, judgment, reply from turns
+            `select id::int, source, work, message, judgment, reply, note, created_at from turns
              where person_id = $1 and assignment_id = $2 and task_id = $3 and id <= $4 order by id`,
             [job.person_id, job.assignment_id, job.task_id, job.id]
         );
         const upload = turns.find((t) => t.id === job.turn_id)!;
-        if (upload.work.length > MAX_WORK) {
-            await apply(job, {
+        const { solution } = task;
+        const finish = (o: Outcome, when = at) => apply(job, isPast(at, job.closes_at) ? afterClosing(o) : o, when);
+
+        // The same answer, or the same reply about it, gets the same result without asking again,
+        // unless the solution was loaded anew since.
+        const earlier = [...turns].reverse().find((t) => t.id < job.id && t.source === job.source && t.judgment && t.created_at > task.updated_at
+            && (job.source === 'upload' ? sameWork(t.work, job.work) : t.id > upload.id && t.message === job.message));
+        if (earlier) return finish({ judgment: earlier.judgment!, reply: earlier.reply, note: earlier.note ?? '', known: true });
+
+        const limits = await limitsOf(job.course);
+        if (upload.work.length > limits.answerLength) {
+            return finish({
                 judgment: 'blank', note: 'Too long to be checked.',
                 reply: 'This answer is too long to be checked. Remove printed output and data from this exercise and keep only your code and your text.',
-            }, at);
-            return;
+            });
         }
-        if (await callsToday(job, at) >= dailyLimit) return wait('limit', nextMidnight(at));
+        const used = await callsToday(job, at);
+        const others = [...calling].filter((c) => c.course === job.course);
+        if (used.student + others.filter((c) => c.person_id === job.person_id).length >= limits.perStudent
+            || used.course + others.length >= limits.perCourse) return wait('limit', nextMidnight(at));
+        calling.add(job);
 
         const input = {
             exercise: job.starter, solution, work: withoutName(upload.work, job),
-            hints: turns.filter((t) => t.judgment === 'hint' && t.reply).map((t) => t.reply!).slice(-5),
+            hints: [...new Set(turns.filter((t) => t.judgment === 'hint' && t.reply).map((t) => t.reply!))].slice(-5),
         };
         // Lines the student already has are no secret.
         const known = `${job.starter}\n${upload.work}`;
@@ -257,7 +291,7 @@ export function createChecker(options: { judge: Judge; now?: () => Date; dailyLi
                 outcome = { judgment: 'staff', reply: NEUTRAL.staff, note: `The answer contains text addressed to the checker. ${judged.note}` };
             }
             await logCall(job, judged.usage, at);
-            await apply(job, outcome, now());
+            await finish(outcome, now());
         } catch (err) {
             if (err instanceof ClaudeUnavailable) {
                 console.error(`[homework] Claude cannot be reached (${err.message}). Trying again later.`);
@@ -272,6 +306,8 @@ export function createChecker(options: { judge: Judge; now?: () => Date; dailyLi
                     await wait('claude', new Date(at.getTime() + RETRY_UNUSABLE));
                 }
             } else throw err;
+        } finally {
+            calling.delete(job);
         }
     }
 

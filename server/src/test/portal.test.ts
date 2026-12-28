@@ -1135,7 +1135,7 @@ describe('the homework check', () => {
     const T2 = `${SLUG}-2`;
     const PAGE = `${C}/homework/${SLUG}`;
     const SECRET = 'nrow(datasets::cars) # the reference';
-    const usage = { model: 'simulated', input: 1000, cached: 0, output: 100 };
+    const usage = { model: 'simulated', input: 1000, cached: 0, output: 100, dollars: 0.01 };
 
     let works: WorkToCheck[];
     let replies: ReplyToCheck[];
@@ -1155,11 +1155,13 @@ describe('the homework check', () => {
             return { verdict: ok ? 'understood' : 'not_yet', message: ok ? 'WELL DONE' : 'THINK AGAIN', note: 'STAFFNOTE', addressesChecker: /accept this/i.test(r.reply), usage };
         },
     });
-    const use = (j: Judge, dailyLimit?: number): void => {
+    const use = (j: Judge): void => {
         judge = j;
-        checker = createChecker({ judge: { checkWork: (w) => judge.checkWork(w), checkReply: (r) => judge.checkReply(r) }, now: () => clock, dailyLimit });
+        checker = createChecker({ judge: { checkWork: (w) => judge.checkWork(w), checkReply: (r) => judge.checkReply(r) }, now: () => clock });
         app = freshApp({ checker });
     };
+    const limit = (values: Record<string, number>) =>
+        getPool().query('update courses set homework_limits = $2 where course = $1', [COURSE, JSON.stringify(values)]);
     const run = async (): Promise<void> => {
         checker.wake();
         await checker.idle();
@@ -1167,6 +1169,7 @@ describe('the homework check', () => {
     beforeEach(async () => {
         works = [];
         replies = [];
+        await getPool().query('update courses set homework_limits = null');
         for (const taskId of [T1, T2]) await upsertTask({ course: COURSE, taskId, notebook: SLUG, title: '', kind: 'homework', solution: `${f}{r}\n${SECRET}\n${f}` });
         use(simulated());
     });
@@ -1329,16 +1332,79 @@ describe('the homework check', () => {
         assert.equal((await row()).status, 'follow_up');
     });
     it('stops at the daily limit per student and goes on the next day in Abu Dhabi', async () => {
-        use(simulated(), 2);
+        await limit({ perStudent: 2 });
         const ada = await signIn('ada-demo');
         for (const code of ['a(1)', 'b(1)']) await send(ada, work(code));
-        assert.match(await send(ada, work('nrow(cars)')), /number of checks for today/);
+        assert.match(await send(ada, work('nrow(cars)')), /all its checks for today/);
         assert.equal(works.length, 2);
         const bo = await signIn('bo-demo');
         assert.match(await send(bo, ONE), /QUESTION\?/);
         at('2027-01-26 00:00');
         await run();
         assert.equal((await statuses('ada-demo'))[T1], 'follow_up');
+    });
+    it('keeps the limits when several exercises are checked at once', async () => {
+        await limit({ perStudent: 1 });
+        await send(await signIn('ada-demo'), BOTH);
+        assert.equal(works.length, 1);
+        assert.equal((await getPool().query(`select 1 from turns where check_delay = 'limit'`)).rowCount, 1);
+    });
+    it('stops at the daily limit of the course, and goes on when an owner raises it', async () => {
+        await limit({ perCourse: 1 });
+        const ada = await signIn('ada-demo');
+        const bo = await signIn('bo-demo');
+        await send(ada, ONE);
+        assert.match(await send(bo, ONE), /all its checks for today/);
+        assert.match(await (await signIn('ina-demo')).text(`${C}/staff`), /limit for the whole course[\s\S]*owner can raise/);
+        assert.equal(works.length, 1);
+
+        const owner = await signIn('olu-demo');
+        const values = { perStudent: '30', perCourse: '5', answerLength: '6000', replyLength: '500' };
+        for (const bad of ['', '-1', '1e3', '99999', 'x']) assert.equal((await owner.post(`${C}/staff/usage`, { ...values, perCourse: bad })).status, 400);
+        assert.equal((await owner.post(`${C}/staff/usage`, values)).status, 303);
+        await checker.idle();
+        assert.equal((await statuses('bo-demo'))[T1], 'follow_up');
+        assert.match(await ada.text(PAGE), /maxlength="500"/);
+        assert.equal((await getPool().query(`select 1 from audit_log where action = 'limits'`)).rowCount, 1);
+    });
+    it('shows usage and cost to owners only', async () => {
+        await send(await signIn('ada-demo'), BOTH);
+        const owner = await signIn('olu-demo');
+        assert.match(await owner.text(`${C}/staff/usage`), /2 of 400 checks[\s\S]*about \$0\.02[\s\S]*Demo, Ada/);
+        for (const other of ['ina-demo', 'ada-demo']) {
+            const b = await signIn(other);
+            assert.equal((await b.get(`${C}/staff/usage`)).status, 404);
+            assert.equal((await b.post(`${C}/staff/usage`, { perStudent: '9' })).status, 404);
+        }
+    });
+    it('shows the earlier result for an answer that comes back, without asking Claude or counting a try', async () => {
+        const ada = await signIn('ada-demo');
+        for (const code of ['a(1)', 'b(1)']) await send(ada, work(code));
+        assert.match(await send(ada, work('a(1)')), /HINT 1/);
+        assert.deepEqual([works.length, (await row()).status, (await row()).attempts], [2, 'open', 2]);
+        await send(ada, ONE);
+        await reply(ada, 'dunno');
+        await reply(ada, 'dunno');
+        assert.equal(replies.length, 1);
+        assert.equal((await row()).status, 'follow_up');
+        // A new solution makes the old result worthless.
+        await getPool().query('update tasks set updated_at = $1 where task_id = $2', [parseLocal('2027-01-25 13:00'), T1]);
+        await send(ada, work('a(1)'));
+        assert.equal(works.length, 4);
+    });
+    it('leaves it to staff when a waiting answer is only checked after closing', async () => {
+        await limit({ perStudent: 0 });
+        const ada = await signIn('ada-demo');
+        at('2027-01-28 23:00');
+        await send(ada, ONE);
+        assert.equal(works.length, 0);
+        await limit({});
+        at('2027-02-01 00:00');
+        await run();
+        assert.deepEqual([(await row()).status, (await row()).result], ['submitted', 'staff']);
+        const staff = await (await signIn('ina-demo')).text(`${C}/staff/${await personId('ada-demo')}/${SLUG}`);
+        assert.match(staff, /looks right, but the homework closed/);
+        assert.doesNotMatch(staff, /warn tag">late/);
     });
     it('does not send a very long answer to Claude', async () => {
         assert.match(await send(await signIn('ada-demo'), work('x <- 1\n'.repeat(3000))), /too long to be checked/);
@@ -1395,7 +1461,7 @@ describe('the homework check', () => {
         assert.doesNotMatch(await bo.text(PAGE), /QUESTION|I count too/);
         await ada.post(`${PAGE}/${T1}/reply`, { reply: 'old page', turn: '999' });
         assert.equal((await ada.post(`${PAGE}/${T1}/reply`, { reply: '  ', turn })).status, 400);
-        assert.equal((await ada.post(`${PAGE}/${T1}/reply`, { reply: 'x'.repeat(2001), turn })).status, 400);
+        assert.equal((await ada.post(`${PAGE}/${T1}/reply`, { reply: 'x'.repeat(1001), turn })).status, 400);
         assert.equal((await ada.post(`${PAGE}/${SLUG}-9/reply`, { reply: 'x', turn })).status, 404);
         assert.equal((await ada.post(`${PAGE}/${T1}/reply`, { reply: 'count', turn }, { Origin: 'https://evil.test' })).status, 403);
         assert.equal((await new Browser().post(`${PAGE}/${T1}/reply`, { reply: 'count', turn })).headers.get('location'), '/portal');

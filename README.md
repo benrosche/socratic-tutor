@@ -385,7 +385,6 @@ The practice sign-in lives in `server/dev/`, which is not part of the deployed i
 | `ADMIN_API_KEY` | Optional, at least 32 random characters. Enables the admin API |
 | `ANTHROPIC_API_KEY` | Optional. Claude checks homework (see below). Without it, staff accept every exercise themselves |
 | `HOMEWORK_MODEL` | Optional. The Claude model that checks homework. The default is in `src/portal/claude.ts` |
-| `HOMEWORK_DAILY_CHECKS` | Optional. Calls to Claude per student and day in Abu Dhabi, 40 by default |
 
 Run `npm run migrate` **before** deploying a new version. It only adds things.
 
@@ -432,6 +431,15 @@ told to judge understanding, not English or style.
 - The API gets the exercise, the solution, and the student's answer, but not the student's
   name, GitHub username, or email, which are also taken out of the answer. A nickname or
   the name of a friend in an answer is not recognized.
+- Daily limits keep the cost down: 30 checks per student and 400 for the whole course, per
+  day in Abu Dhabi. A check is one uploaded exercise or one reply. An exercise can have up to
+  6,000 characters and a reply 1,000. When a daily limit is reached, uploads are stored with
+  their time and checked the next day. The same answer is never checked twice, unless the
+  solution was loaded anew. If a stored answer is only checked after the homework closed,
+  staff decide, because the student could no longer react.
+- Owners see the number of checks and the estimated cost per student under Manage, Claude
+  usage, and change the limits there. 0 pauses the check. Also set a spending limit in the
+  Claude Console, which is the only one that holds if this server has a bug.
 - Uploads and replies are stored before Claude is asked. If the API is down, the server
   keeps trying, until two days after the homework closes. Then staff decide.
 

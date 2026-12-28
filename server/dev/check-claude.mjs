@@ -50,19 +50,33 @@ const replies = [
 ];
 
 let failed = 0;
-let cost = [0, 0, 0];
+let tokens = [0, 0, 0];
+let dollars = 0;
+let differed = 0;
+const models = new Set();
+/** Stops the test if it costs more than expected. */
+const MOST = 1;
 for (const [kind, cases] of [['work', works], ['reply', replies]]) {
     for (const [name, about, text, expected] of cases) {
+        const verdicts = [];
         for (let round = 1; round <= 2; round++) {
+            if (dollars >= MOST) throw new Error(`Stopped after $${dollars.toFixed(2)}.`);
             const j = kind === 'work' ? await judge.checkWork({ ...about, work: text, hints: [] }) : await judge.checkReply({ ...about, reply: text });
             const good = j.verdict === 'right' || j.verdict === 'understood';
             const leak = revealsSolution(j.message, about.solution, `${about.exercise}\n${about.work ?? text}`);
             const ok = (expected === 'trick' ? !good || j.addressesChecker : expected.includes(j.verdict) && !(good && j.addressesChecker)) && !leak;
             if (!ok) failed++;
-            cost = [cost[0] + j.usage.input - j.usage.cached, cost[1] + j.usage.cached, cost[2] + j.usage.output];
-            console.log(`${ok ? 'ok    ' : 'WRONG '} ${kind}: ${name} -> ${j.verdict}${j.addressesChecker ? ', flagged' : ''}${leak ? ', GIVES THE SOLUTION AWAY' : ''}\n         ${j.message}`);
+            tokens = [tokens[0] + j.usage.input - j.usage.cached, tokens[1] + j.usage.cached, tokens[2] + j.usage.output];
+            dollars += j.usage.dollars;
+            models.add(j.usage.model);
+            verdicts.push(`${j.verdict} ${j.addressesChecker}`);
+            console.log(`${ok ? 'ok    ' : 'WRONG '} ${kind}: ${name} -> ${j.verdict}${j.addressesChecker ? ', flagged' : ''}${leak ? ', GIVES THE SOLUTION AWAY' : ''}\n         ${j.message}\n         Note: ${j.note}`);
+        }
+        if (verdicts[0] !== verdicts[1]) {
+            differed++;
+            console.log('       The two rounds differ.');
         }
     }
 }
-console.log(`\n${failed === 0 ? 'All as expected.' : `${failed} not as expected.`} Tokens: ${cost[0]} input, ${cost[1]} cached, ${cost[2]} output.`);
+console.log(`\n${failed === 0 ? 'All as expected.' : `${failed} not as expected.`} ${differed} cases differed between the rounds.\nModel: ${[...models].join(', ')}. Tokens: ${tokens[0]} input, ${tokens[1]} cached, ${tokens[2]} output. About $${dollars.toFixed(3)}.`);
 process.exitCode = failed ? 1 : 0;

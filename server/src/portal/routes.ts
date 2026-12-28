@@ -4,19 +4,19 @@ import express, { Router, type NextFunction, type Request, type Response } from 
 import multer from 'multer';
 import { tutorActivity } from '../dashboard.js';
 import { normalizeStudent } from '../usernames.js';
-import { MAX_REPLY } from './checks.js';
+import { TRIES } from './checks.js';
 import type { PortalConfig } from './config.js';
 import {
-    addExercise, assignments, claimRosterEntries, classTable, conversation, createCourse, createSession, deleteSession, dueFor, editExercise, ExerciseProblem, exercises, exerciseStates,
-    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, hasClass, issueToken, landingCourse, markOpened, nextTaskId, peopleForAccount, renameCourse, revokeToken,
-    roster, saveFeedback, saveReply, sessionAccount, setArchived, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo, withSolution,
-    type Assignment, type Exercise, type ExerciseState, type Membership, type Person, type Summary, type Turn,
+    addExercise, assignments, checkUsage, claimRosterEntries, classTable, conversation, createCourse, createSession, deleteSession, dueFor, editExercise, ExerciseProblem, exercises, exerciseStates,
+    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, hasClass, issueToken, landingCourse, limitsOf, markOpened, nextTaskId, peopleForAccount, renameCourse, revokeToken,
+    roster, saveFeedback, saveLimits, saveReply, sessionAccount, setArchived, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo, withSolution,
+    type Assignment, type Exercise, type ExerciseState, type Limits, type Membership, type Person, type Summary, type Turn,
 } from './data.js';
 import { bulkZip, downloadName, sendFile } from './downloads.js';
 import { exerciseTemplate, readExercise } from './homework.js';
 import { html, page, SCRIPT, STYLE, type Html } from './html.js';
 import { randomToken, rateLimiter, readCookie, requireSameOrigin } from './security.js';
-import { formatExact, formatTime, isPast, parseLocal, toLocalInput } from './time.js';
+import { formatExact, formatTime, isPast, parseLocal, startOfDay, toLocalInput } from './time.js';
 import { acceptUpload, inspect, MAX_BYTES, UploadProblem } from './upload.js';
 
 interface Locals {
@@ -291,7 +291,7 @@ export function portalRouter(config: PortalConfig): Router {
     const send = (res: PortalResponse, active: string, title: string, body: Html, opts: { status?: number } = {}): void => {
         const { me, mine, classroom } = res.locals;
         // For staff, the pages reached through Manage keep Manage highlighted.
-        if (isStaff(me) && ['people', 'homework', 'setup', 'exercises'].includes(active)) active = 'manage';
+        if (isStaff(me) && ['people', 'homework', 'setup', 'exercises', 'usage'].includes(active)) active = 'manage';
         const link = (key: string, path: string, label: string) =>
             html`<a class="${active === key ? 'on' : ''}" href="${home(me)}${path}">${label}</a>`;
         // A course that only runs the tutor has no use for Home and Feedback.
@@ -366,19 +366,19 @@ export function portalRouter(config: PortalConfig): Router {
     const talk = (who: string, text: string | null): Html | false => !!text && html`<b>${who}</b><p class="said">${text}</p>`;
 
     /** What was said about the current answer, and the form if a reply is due. */
-    const dialogue = (a: Assignment, x: ExerciseState | undefined, turns: Turn[], me: Person): Html | false => {
+    const dialogue = (a: Assignment, x: ExerciseState | undefined, turns: Turn[], me: Person, limits: Limits): Html | false => {
         if (!x || x.turn_id === null || (x.status === 'open' && x.result !== 'hint')) return false;
         const said = turns.filter((t) => t.task_id === x.task_id && t.id >= x.turn_id! && (t.reply || t.message));
         const asks = x.status === 'follow_up' && !x.checking && isOpen(a);
         return html`${said.length > 0 && html`<div class="talk ${asks ? 'asks' : ''}">${said.map((t) => html`${talk('You', t.message)}${talk('Claude', t.reply)}`)}</div>`}
             ${x.checking && !x.delay && html`<p class="muted" data-waiting>Claude is reading your answer. This page updates by itself.</p>`}
             ${x.checking && x.delay && html`<p class="muted">${x.delay === 'limit'
-                ? 'You have reached the number of checks for today. Your answer is stored and will be checked tomorrow.'
+                ? 'Claude has done all its checks for today. Your answer is stored and will be checked tomorrow. The time you uploaded it is what counts.'
                 : 'Your answer is stored. Checking it takes longer than usual, so please look again later.'}</p>`}
             ${asks && html`<form class="reply" method="post" action="${home(me)}/homework/${a.slug}/${x.task_id}/reply">
                 <input type="hidden" name="turn" value="${x.turn_id}">
                 <label for="reply-${x.turn_id}">Your answer, in one or two sentences. Your English does not matter.</label>
-                <textarea id="reply-${x.turn_id}" name="reply" required maxlength="${MAX_REPLY}"></textarea>
+                <textarea id="reply-${x.turn_id}" name="reply" required maxlength="${limits.replyLength}"></textarea>
                 <button>Send</button></form>`}
             ${x.status === 'open' && isOpen(a) && html`<p class="muted">Correct it in your homework file, save it, and upload the file again.</p>`}
             ${x.result === 'staff' && isOpen(a) && html`<p class="muted">Your instructors decide on this exercise. You can still upload a better answer.</p>`}`;
@@ -386,8 +386,8 @@ export function portalRouter(config: PortalConfig): Router {
 
     const showHomework = async (res: PortalResponse, a: Assignment, note?: { problem?: string; receipt?: string }): Promise<void> => {
         const { me } = res.locals;
-        const [all, states, [ext], files, turns] = await Promise.all([
-            exercises([a.id]), exerciseStates([a.id], me.id), extensions([a.id], me.id), submissions(a.id, me.id), conversation(a.id, me.id),
+        const [all, states, [ext], files, turns, limits] = await Promise.all([
+            exercises([a.id]), exerciseStates([a.id], me.id), extensions([a.id], me.id), submissions(a.id, me.id), conversation(a.id, me.id), limitsOf(me.course),
         ]);
         const s = summarize(a, all, states, ext);
         const t = now();
@@ -400,7 +400,7 @@ export function portalRouter(config: PortalConfig): Router {
             ${t >= a.opens_at && all.map((e) => {
                 const x = states.find((y) => y.task_id === e.task_id);
                 return html`<div class="card" id="${e.task_id}"><div class="top"><a href="${home(me)}/homework/${a.slug}/${e.task_id}">${e.title || e.task_id}</a>
-                    ${standing(a, x)}</div>${dialogue(a, x, turns, me)}</div>`;
+                    ${standing(a, x)}</div>${dialogue(a, x, turns, me, limits)}</div>`;
             })}
             ${isOpen(a) && html`<h2>Upload your homework</h2>
                 <form method="post" enctype="multipart/form-data" action="${home(me)}/homework/${a.slug}/upload">
@@ -429,13 +429,14 @@ export function portalRouter(config: PortalConfig): Router {
             notFound(res);
             return;
         }
-        const [states, [ext], turns] = await Promise.all([exerciseStates([a.id], me.id), extensions([a.id], me.id), conversation(a.id, me.id)]);
+        const [states, [ext], turns, limits] = await Promise.all([
+            exerciseStates([a.id], me.id), extensions([a.id], me.id), conversation(a.id, me.id), limitsOf(me.course)]);
         const mine = states.find((x) => x.task_id === e.task_id);
         send(res, 'homework', e.title || e.task_id, html`<p><a href="${home(me)}/homework/${a.slug}">${a.title}</a></p>
             <h1>${e.title || e.task_id}</h1>
             <p>${standing(a, mine)}${mine?.answered_at && html`<br>
                 <span class="muted">Your answer arrived ${formatTime(mine.answered_at)}${isPast(mine.answered_at, dueFor(a, ext)) && ', after the deadline'}</span>`}</p>
-            ${dialogue(a, mine, turns, me)}
+            ${dialogue(a, mine, turns, me, limits)}
             ${mine?.work && html`<h2>Your answer</h2><pre>${mine.work}</pre>`}
             <h2>The exercise</h2>
             <p class="muted">Answer it in your homework file in Positron. If it is missing there, or looks different, copy it from here.</p>
@@ -482,9 +483,10 @@ export function portalRouter(config: PortalConfig): Router {
         }
         const text = field(req, 'reply').replace(/\r\n?/g, '\n').trim();
         const turnId = Number(field(req, 'turn'));
+        const { replyLength } = await limitsOf(me.course);
         const problem = !isOpen(a) ? `This homework closed on ${formatTime(a.closes_at)}, so your answer was not stored. Your instructors will look at the exercise.`
             : !text ? 'Please write an answer first.'
-            : text.length > MAX_REPLY ? `Please keep your answer under ${MAX_REPLY} characters.`
+            : text.length > replyLength ? `Please keep your answer under ${replyLength} characters.`
             : !replies.hit(String(me.id)) ? 'Too many answers in a short time. Please wait ten minutes.'
             : null;
         if (problem) {
@@ -664,6 +666,11 @@ install_tutor(
 
     // --- staff ---
 
+    const pausedToday = async (id: string): Promise<boolean> => {
+        const [limits, usage] = await Promise.all([limitsOf(id), checkUsage(id, startOfDay(now()))]);
+        return usage.reduce((n, u) => n + u.today, 0) >= limits.perCourse;
+    };
+
     course.get('/staff', staff, async (req, res: PortalResponse) => {
         const { me } = res.locals;
         const { homework, rows } = await classTable(me.course);
@@ -683,7 +690,10 @@ install_tutor(
             return html`<span class="${overdue ? 'warn' : 'muted'}">${overdue ? 'not handed in' : 'not yet'}</span>${tags}`;
         };
 
+        const paused = checker && await pausedToday(me.course);
         send(res, 'staff', 'Home', html`<h1>Homework submissions</h1>
+            ${paused && html`<div class="message problem">Claude has reached the limit for the whole course, so new answers are stored and checked tomorrow.
+                ${me.role === 'owner' ? html`<a href="${home(me)}/staff/usage">See the usage</a>` : 'The course owner can raise the limit.'}</div>`}
             ${sections.length > 1 && html`<p class="row">Section:
                 <a class="button quiet" href="?">All</a>
                 ${sections.map((s) => html`<a class="button quiet" href="?section=${encodeURIComponent(s)}">${s}</a>`)}
@@ -717,8 +727,56 @@ install_tutor(
             ${me.role === 'owner' && card('/staff/people', 'People',
                 'Who is in the course, their role, and whether they have signed in and set up the tutor.')}
             ${classroom && card('/staff/exercises', 'Exercises', 'Add, edit, or delete the exercises of a homework.')}
+            ${classroom && checker && me.role === 'owner' && card('/staff/usage', 'Claude usage',
+                'How many answers Claude checked for each student, what that cost, and the daily limits.')}
             ${classroom && card('/homework', 'Homework as students see it', 'The dates and exercises of each homework, and the upload form.')}
             ${card('/setup', 'Tutor setup', 'Optional. An install command for you, to try the tutor the way students use it.')}`);
+    });
+
+    const LIMITS: { key: keyof Limits; label: string; min: number; max: number }[] = [
+        { key: 'perStudent', label: 'Checks per student and day', min: 0, max: 1000 },
+        { key: 'perCourse', label: 'Checks for the whole course per day', min: 0, max: 10_000 },
+        { key: 'answerLength', label: 'Longest answer to an exercise, in characters', min: 500, max: 20_000 },
+        { key: 'replyLength', label: 'Longest reply to a question, in characters', min: 100, max: 5000 },
+    ];
+
+    const showUsage = async (res: PortalResponse, problem?: string): Promise<void> => {
+        const { me } = res.locals;
+        const [limits, usage, people] = await Promise.all([limitsOf(me.course), checkUsage(me.course, startOfDay(now())), roster(me.course)]);
+        const sum = (key: 'today' | 'total' | 'dollars'): number => usage.reduce((n, u) => n + u[key], 0);
+        const money = (d: number): string => (d > 0 && d < 0.01 ? 'under $0.01' : `$${d.toFixed(2)}`);
+        const names = new Map(people.map((p) => [p.id, displayName(p)]));
+        send(res, 'usage', 'Claude usage', html`<h1>Claude usage</h1>
+            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
+            <p>Today: ${sum('today')} of ${limits.perCourse} checks. Since the start: ${sum('total')} checks, about ${money(sum('dollars'))}.</p>
+            <p class="muted">A check is one uploaded exercise or one reply that Claude reads. The cost is an estimate from Anthropic’s list prices. The bill is in the Claude Console.</p>
+            ${usage.length > 0 && html`<div class="scroll"><table class="grid"><tr><th>Student</th><th>Today</th><th>In total</th><th>Cost</th></tr>
+            ${usage.map((u) => html`<tr><td>${names.get(u.person_id) ?? 'No longer on the list'}</td>
+                <td>${u.today >= limits.perStudent ? html`<span class="warn">${u.today}, limit reached</span>` : u.today}</td><td>${u.total}</td><td>${money(u.dollars)}</td></tr>`)}
+            </table></div>`}
+            <h2>Limits</h2>
+            <p class="muted">When a daily limit is reached, uploads are still stored with their time and checked the next day. 0 pauses the check.
+                A homework with four exercises needs 8 checks if everything is right at once, and 24 if a student uses every try.
+                After ${TRIES} wrong tries, an exercise goes to staff. The same answer is never checked twice.</p>
+            <form method="post" action="${home(me)}/staff/usage">
+                ${LIMITS.map((l) => html`<p><label for="${l.key}">${l.label}</label>
+                    <input type="number" id="${l.key}" name="${l.key}" min="${l.min}" max="${l.max}" value="${limits[l.key]}" required></p>`)}
+                <button>Save limits</button></form>`, { status: problem ? 400 : 200 });
+    };
+
+    course.get('/staff/usage', owner, async (_req, res: PortalResponse) => showUsage(res));
+
+    course.post('/staff/usage', owner, async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const wanted = LIMITS.map((l) => ({ ...l, value: /^\d{1,6}$/.test(field(req, l.key).trim()) ? Number(field(req, l.key)) : NaN }));
+        const wrong = wanted.find((l) => !(l.value >= l.min && l.value <= l.max));
+        if (wrong) {
+            await showUsage(res, `“${wrong.label}” must be a number from ${wrong.min} to ${wrong.max}. Nothing was changed.`);
+            return;
+        }
+        await saveLimits(me, Object.fromEntries(wanted.map((l) => [l.key, l.value])) as unknown as Limits, now());
+        checker?.wake();
+        res.redirect(303, `${home(me)}/staff/usage`);
     });
 
     course.get('/staff/people', owner, async (_req, res: PortalResponse) => {

@@ -23,7 +23,7 @@ export interface PortalConfig {
 }
 
 export function portalFromEnv(env: NodeJS.ProcessEnv = process.env): PortalConfig {
-    const { PORTAL_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, UPLOAD_DIR, ADMIN_API_KEY, ANTHROPIC_API_KEY, HOMEWORK_MODEL, HOMEWORK_DAILY_CHECKS } = env;
+    const { PORTAL_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, UPLOAD_DIR, ADMIN_API_KEY, ANTHROPIC_API_KEY, HOMEWORK_MODEL } = env;
     return {
         origin: PORTAL_URL ? new URL(PORTAL_URL).origin : null,
         identity: GITHUB_CLIENT_ID && GITHUB_CLIENT_SECRET
@@ -34,10 +34,7 @@ export function portalFromEnv(env: NodeJS.ProcessEnv = process.env): PortalConfi
         storage: UPLOAD_DIR ? folderStorage(UPLOAD_DIR) : null,
         adminKey: ADMIN_API_KEY || null,
         checker: ANTHROPIC_API_KEY
-            ? createChecker({
-                judge: claudeJudge({ apiKey: ANTHROPIC_API_KEY, model: HOMEWORK_MODEL }),
-                dailyLimit: Number(HOMEWORK_DAILY_CHECKS) || undefined,
-            })
+            ? createChecker({ judge: claudeJudge({ apiKey: ANTHROPIC_API_KEY, model: HOMEWORK_MODEL }) })
             : null,
         installer: 'https://raw.githubusercontent.com/benrosche/socratic-tutor/master/install.R',
         now: () => new Date(),

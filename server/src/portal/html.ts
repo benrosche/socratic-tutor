@@ -65,9 +65,9 @@ a.card:hover { border-color:var(--accent); }
 button, .button { display:inline-block; font:inherit; font-size:.95rem; min-height:2.6rem; padding:.45rem 1rem; cursor:pointer;
   border:1px solid var(--accent); border-radius:8px; background:var(--accent); color:var(--on); text-decoration:none; }
 button.quiet, .button.quiet { background:none; color:var(--accent); border-color:var(--line); }
-input[type=text] { display:block; width:100%; }
+input[type=text] { display:block; width:100%; } input[type=number] { display:block; width:9rem; }
 .row details[open] { flex-basis:100%; }
-input[type=file], input[type=datetime-local], input[type=text] { font:inherit; max-width:100%; min-height:2.6rem; padding:.4rem; border:1px solid var(--line);
+input[type=file], input[type=datetime-local], input[type=number], input[type=text] { font:inherit; max-width:100%; min-height:2.6rem; padding:.4rem; border:1px solid var(--line);
   border-radius:8px; background:var(--bg); color:var(--fg); }
 textarea { display:block; width:100%; min-height:9rem; font:inherit; padding:.6rem; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); }
 fieldset { border:0; padding:0; margin:0 0 .8rem; } legend { padding:0; }

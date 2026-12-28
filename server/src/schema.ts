@@ -215,7 +215,7 @@ create index if not exists turns_check_after_idx on turns (check_after) where ch
 -- 'hint': open because the last try was wrong. 'staff': submitted, and staff decide.
 alter table exercise_status add column if not exists result text;
 
--- What was sent to Claude: for the daily limit per student, and to see the cost.
+-- What was sent to Claude: for the daily limits, and to see the cost.
 create table if not exists claude_calls (
     id            bigserial   primary key,
     course        text        not null,
@@ -225,9 +225,14 @@ create table if not exists claude_calls (
     input_tokens  integer     not null,       -- all input, cached or not
     cached_tokens integer     not null,
     output_tokens integer     not null,
+    dollars       numeric     not null,       -- estimated from list prices at the time
     at            timestamptz not null default now()
 );
 create index if not exists claude_calls_person_at_idx on claude_calls (person_id, at);
+create index if not exists claude_calls_course_at_idx on claude_calls (course, at);
+
+-- Limits an owner changed, as {perStudent, perCourse, answerLength, replyLength}.
+alter table courses add column if not exists homework_limits jsonb;
 
 -- A session belongs to a GitHub account, not to a person row: the roster is
 -- checked again on every request, so removing someone takes effect at once.

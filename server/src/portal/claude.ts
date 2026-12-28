@@ -14,7 +14,20 @@ export interface Usage {
     input: number;
     cached: number;
     output: number;
+    /** Estimated from the list prices below. */
+    dollars: number;
 }
+
+/** US dollars per million tokens, Dec 2026: new input, written to the cache, read from it, output. */
+const PRICES: [RegExp, [number, number, number, number]][] = [
+    [/sonnet/, [2, 2.5, 0.1, 10]],
+    // Also for a model this list does not know, so that an estimate is rather too high.
+    [/./, [4, 5, 0.2, 20]],
+];
+const dollars = (model: string, tokens: [number, number, number, number]): number => {
+    const price = PRICES.find(([name]) => name.test(model))![1];
+    return tokens.reduce((sum, n, i) => sum + (n * price[i]) / 1e6, 0);
+};
 
 export interface Judgment<V extends string> {
     verdict: V;
@@ -94,7 +107,7 @@ const answerFormat = <V extends string>(verdicts: readonly V[]) => z.object({
 
 export function claudeJudge(options: { apiKey: string; model?: string }): Judge {
     const client = new Anthropic({ apiKey: options.apiKey, timeout: 60_000, maxRetries: 2 });
-    const model = options.model || 'claude-opus-5-6';
+    const model = options.model || 'claude-sonnet-5-6';
 
     async function ask<V extends string>(
         verdicts: readonly V[], input: WorkToCheck, task: string, fromStudent: Record<string, unknown>
@@ -105,7 +118,7 @@ export function claudeJudge(options: { apiKey: string; model?: string }): Judge 
             response = await client.beta.messages.create({
                 model,
                 max_tokens: 6000,
-                // If a safety filter wrongly declines a homework answer, another model takes over.
+                // If a safety filter wrongly declines a homework answer, an earlier Sonnet takes over.
                 betas: ['server-side-fallback-2026-07-01'],
                 fallbacks: 'default',
                 output_config: { effort: 'medium', format: betaZodOutputFormat(format) },
@@ -130,9 +143,10 @@ export function claudeJudge(options: { apiKey: string; model?: string }): Judge 
 
         const u = response.usage;
         const cached = u.cache_read_input_tokens ?? 0;
+        const written = u.cache_creation_input_tokens ?? 0;
         const usage = {
-            model: response.model, cached, output: u.output_tokens,
-            input: u.input_tokens + (u.cache_creation_input_tokens ?? 0) + cached,
+            model: response.model, cached, output: u.output_tokens, input: u.input_tokens + written + cached,
+            dollars: dollars(response.model, [u.input_tokens, written, cached, u.output_tokens]),
         };
         if (response.stop_reason !== 'end_turn') throw new UnusableAnswer(`stopped with ${response.stop_reason}`, usage);
         const text = response.content.filter((b) => b.type === 'text').at(-1)?.text ?? '';

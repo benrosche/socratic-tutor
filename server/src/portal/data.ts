@@ -683,6 +683,53 @@ export async function withSolution(a: Assignment): Promise<Set<string>> {
 
 // --- STAFF ACTIONS -----------------------------------------------------------------
 
+// --- LIMITS AND USAGE OF THE HOMEWORK CHECK ----------------------------------------
+
+export interface Limits {
+    /** Calls to Claude per student and per course, each per day in Abu Dhabi. 0 pauses the check. */
+    perStudent: number;
+    perCourse: number;
+    /** Characters of one exercise as handed in, and of one reply. */
+    answerLength: number;
+    replyLength: number;
+}
+
+/** A homework with four exercises needs 8 calls, and 24 if a student uses every try. */
+export const DEFAULT_LIMITS: Limits = { perStudent: 30, perCourse: 400, answerLength: 6000, replyLength: 1000 };
+
+export async function limitsOf(course: string): Promise<Limits> {
+    const [row] = await many<{ homework_limits: Partial<Limits> | null }>('select homework_limits from courses where course = $1', [course]);
+    return { ...DEFAULT_LIMITS, ...row?.homework_limits };
+}
+
+/** Answers that waited for a limit are looked at again at once. */
+export async function saveLimits(actor: Person, limits: Limits, now: Date): Promise<void> {
+    const before = await limitsOf(actor.course);
+    await transaction(async (db) => {
+        await db.query('update courses set homework_limits = $2 where course = $1', [actor.course, JSON.stringify(limits)]);
+        await db.query(
+            `update turns t set check_after = $2 from assignments a
+             where a.id = t.assignment_id and a.course = $1 and t.check_after is not null and t.check_delay = 'limit'`, [actor.course, now]);
+        await audit(db, { course: actor.course, actor, action: 'limits', detail: { from: before, to: limits } });
+    });
+}
+
+export interface CheckUsage {
+    person_id: number;
+    today: number;
+    total: number;
+    dollars: number;
+}
+
+/** Calls to Claude per student, most first. */
+export async function checkUsage(course: string, dayStart: Date): Promise<CheckUsage[]> {
+    return many<CheckUsage>(
+        `select person_id::int, count(*) filter (where at >= $2)::int as today, count(*)::int as total, sum(dollars)::float8 as dollars
+         from claude_calls where course = $1 group by person_id order by total desc, person_id`,
+        [course, dayStart]
+    );
+}
+
 async function audit(
     db: pg.Pool | pg.PoolClient,
     e: { course: string; actor: Person | null; action: string; person?: Person; assignment?: Assignment; detail?: unknown }
