@@ -16,16 +16,23 @@
     "migrate": "tsc -p . && node dist/migrate.js",
     "verify": "tsc -p . && node dist/verify.js",
     "test": "tsc -p . && node --test \"dist/test/*.test.js\"",
-    "add-course": "tsc -p . && node dist/add-course.js"
+    "add-course": "tsc -p . && node dist/add-course.js",
+    "add-homework": "node node_modules/typescript/bin/tsc -p . && node dist/add-homework.js",
+    "roster": "node node_modules/typescript/bin/tsc -p . && node dist/import-roster.js",
+    "dev:db": "npm install --prefix dev --no-audit --no-fund && node dev/db.mjs",
+    "dev:portal": "tsc -p . && node dev/portal.mjs",
+    "dev:selection-test": "tsc -p . && node dev/selection-test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.20.0",
     "express": "^5.1.0",
+    "multer": "^2.5.0",
     "pg": "^8.13.1",
     "zod": "^3.25.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
+    "@types/multer": "^2.3.0",
     "@types/node": "^22.10.0",
     "@types/pg": "^8.11.10",
     "typescript": "^5.9.3"

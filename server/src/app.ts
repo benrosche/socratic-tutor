@@ -4,23 +4,25 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { buildServer, type RequestContext } from './tools.js';
 import { renderDashboard } from './dashboard.js';
 import { courseForToken, getPool } from './db.js';
+import { adminRouter } from './portal/admin.js';
+import { portalFromEnv, type PortalConfig } from './portal/config.js';
+import { personForToken } from './portal/data.js';
+import { portalRouter } from './portal/routes.js';
+import { normalizeStudent } from './usernames.js';
 
-/**
- * Identity is self-reported: the student sets TUTOR_STUDENT in their environment
- * and Posit Assistant forwards it as a header. Normalizing here keeps
- * "Alice-NYU", "alice-nyu " and "@alice-nyu" from becoming three students in the
- * dashboard. It is not authentication — see the README.
- */
-export function normalizeStudent(raw: string): string | null {
-    const value = raw.trim().replace(/^@/, '').toLowerCase();
-    if (!/^[a-z\d](?:[a-z\d]|-(?=[a-z\d])){0,38}$/.test(value)) return null;
-    return value;
-}
+export { normalizeStudent };
 
-export function createApp(): Express {
+/** `portal` is passed in by tests and the local dev server; otherwise it comes from the environment. */
+export function createApp(portal: PortalConfig = portalFromEnv()): Express {
     const app = express();
     app.disable('x-powered-by');
+    // Railway's proxy is the one hop in front of us. Without this every visitor
+    // shares the proxy's address, and so shares one sign-in rate limit.
+    app.set('trust proxy', 1);
     app.use(express.json({ limit: '1mb' }));
+
+    app.use('/portal', portalRouter(portal));
+    app.use('/api/admin', adminRouter(portal));
 
     /**
      * Liveness, not readiness — this always answers 200 if the process is serving.
@@ -116,6 +118,19 @@ export function createApp(): Express {
         let course: string | null;
         try {
             course = await courseForToken(match[1]);
+
+            // Not a class token: maybe a personal one from the portal. It already
+            // says who the student is, so X-Tutor-Student is ignored.
+            const person = course ? null : await personForToken(match[1]);
+            if (person) {
+                (req as Request & { ctx: RequestContext }).ctx = {
+                    course: person.course,
+                    student: person.github,
+                    personId: person.id,
+                };
+                next();
+                return;
+            }
         } catch (err) {
             // Distinguished from a bad token on purpose: this is the instructor's
             // problem, not the student's, and saying "invalid token" would send

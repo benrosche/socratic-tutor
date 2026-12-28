@@ -12,6 +12,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { allTaskIds, closePool, deleteTasks, listCourses, upsertTask } from './db.js';
+import { homeworkTaskIds } from './portal/data.js';
 import { listTasks, notebookOf } from './solutions.js';
 
 interface Args {
@@ -86,6 +87,12 @@ async function main(): Promise<void> {
         process.exit(2);
     }
 
+    // Homework solutions are marked so the tutor refuses to send them out: by the
+    // notebook name, or because the exercise belongs to a homework in the portal.
+    const inPortal = new Set(args.dryRun ? [] : await homeworkTaskIds(args.course));
+    const kindOf = (taskId: string) =>
+        notebookOf(taskId).endsWith('_homework') || inPortal.has(taskId) ? 'homework' as const : 'lab' as const;
+
     const loaded: string[] = [];
     const emptyFiles: string[] = [];
 
@@ -106,10 +113,11 @@ async function main(): Promise<void> {
                     notebook: notebookOf(task.taskId),
                     title: task.title,
                     solution: task.solution,
+                    kind: kindOf(task.taskId),
                 });
             }
             loaded.push(task.taskId);
-            console.log(`  ${task.taskId.padEnd(24)} ${task.solution.length.toString().padStart(6)} chars  ${task.title}`);
+            console.log(`  ${task.taskId.padEnd(24)} ${task.solution.length.toString().padStart(6)} chars  ${task.title}${kindOf(task.taskId) === 'homework' ? '  [homework]' : ''}`);
         }
     }
 

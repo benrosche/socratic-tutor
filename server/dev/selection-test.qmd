@@ -1,0 +1,120 @@
+---
+title: "Selection test"
+---
+
+# 1. Short
+
+```{r}
+#| task: selection_test-1
+
+x <- c(4, 8, 15)
+mean(x)
+```
+
+# 2. Tricky characters and a written answer
+
+```{r}
+#| task: selection_test-2
+
+# Quotes "double" and 'single', a backslash \\d+, an umlaut ü, a dash – and 5 < 6 & 7 > 6
+path <- "C:\\data\\file.csv"
+gsub("\\s+", " ", "a   b")
+
+if (TRUE) {
+    y <- mtcars |>
+        subset(mpg > 20)   # this is wrong on purpose: mean(y[mpg])
+    mean(y[mpg])
+}
+
+
+z <- 1 # two empty lines above
+```
+
+My answer: the mean is **higher**, because `y` leaves out the cars below 20.
+
+# 3. Long
+
+```{r}
+#| task: selection_test-3
+
+step_01 <- round(sqrt(1 * 17), 1)  # line 01 of 80
+step_02 <- round(sqrt(2 * 17), 2)  # line 02 of 80
+step_03 <- round(sqrt(3 * 17), 3)  # line 03 of 80
+step_04 <- round(sqrt(4 * 17), 0)  # line 04 of 80
+step_05 <- round(sqrt(5 * 17), 1)  # line 05 of 80
+step_06 <- round(sqrt(6 * 17), 2)  # line 06 of 80
+step_07 <- round(sqrt(7 * 17), 3)  # line 07 of 80
+step_08 <- round(sqrt(8 * 17), 0)  # line 08 of 80
+step_09 <- round(sqrt(9 * 17), 1)  # line 09 of 80
+step_10 <- round(sqrt(10 * 17), 2)  # line 10 of 80
+step_11 <- round(sqrt(11 * 17), 3)  # line 11 of 80
+step_12 <- round(sqrt(12 * 17), 0)  # line 12 of 80
+step_13 <- round(sqrt(13 * 17), 1)  # line 13 of 80
+step_14 <- round(sqrt(14 * 17), 2)  # line 14 of 80
+step_15 <- round(sqrt(15 * 17), 3)  # line 15 of 80
+step_16 <- round(sqrt(16 * 17), 0)  # line 16 of 80
+step_17 <- round(sqrt(17 * 17), 1)  # line 17 of 80
+step_18 <- round(sqrt(18 * 17), 2)  # line 18 of 80
+step_19 <- round(sqrt(19 * 17), 3)  # line 19 of 80
+step_20 <- round(sqrt(20 * 17), 0)  # line 20 of 80
+step_21 <- round(sqrt(21 * 17), 1)  # line 21 of 80
+step_22 <- round(sqrt(22 * 17), 2)  # line 22 of 80
+step_23 <- round(sqrt(23 * 17), 3)  # line 23 of 80
+step_24 <- round(sqrt(24 * 17), 0)  # line 24 of 80
+step_25 <- round(sqrt(25 * 17), 1)  # line 25 of 80
+step_26 <- round(sqrt(26 * 17), 2)  # line 26 of 80
+step_27 <- round(sqrt(27 * 17), 3)  # line 27 of 80
+step_28 <- round(sqrt(28 * 17), 0)  # line 28 of 80
+step_29 <- round(sqrt(29 * 17), 1)  # line 29 of 80
+step_30 <- round(sqrt(30 * 17), 2)  # line 30 of 80
+step_31 <- round(sqrt(31 * 17), 3)  # line 31 of 80
+step_32 <- round(sqrt(32 * 17), 0)  # line 32 of 80
+step_33 <- round(sqrt(33 * 17), 1)  # line 33 of 80
+step_34 <- round(sqrt(34 * 17), 2)  # line 34 of 80
+step_35 <- round(sqrt(35 * 17), 3)  # line 35 of 80
+step_36 <- round(sqrt(36 * 17), 0)  # line 36 of 80
+step_37 <- round(sqrt(37 * 17), 1)  # line 37 of 80
+step_38 <- round(sqrt(38 * 17), 2)  # line 38 of 80
+step_39 <- round(sqrt(39 * 17), 3)  # line 39 of 80
+step_40 <- round(sqrt(40 * 17), 0)  # line 40 of 80
+step_41 <- round(sqrt(41 * 17), 1)  # line 41 of 80
+step_42 <- round(sqrt(42 * 17), 2)  # line 42 of 80
+step_43 <- round(sqrt(43 * 17), 3)  # line 43 of 80
+step_44 <- round(sqrt(44 * 17), 0)  # line 44 of 80
+step_45 <- round(sqrt(45 * 17), 1)  # line 45 of 80
+step_46 <- round(sqrt(46 * 17), 2)  # line 46 of 80
+step_47 <- round(sqrt(47 * 17), 3)  # line 47 of 80
+step_48 <- round(sqrt(48 * 17), 0)  # line 48 of 80
+step_49 <- round(sqrt(49 * 17), 1)  # line 49 of 80
+step_50 <- round(sqrt(50 * 17), 2)  # line 50 of 80
+step_51 <- round(sqrt(51 * 17), 3)  # line 51 of 80
+step_52 <- round(sqrt(52 * 17), 0)  # line 52 of 80
+step_53 <- round(sqrt(53 * 17), 1)  # line 53 of 80
+step_54 <- round(sqrt(54 * 17), 2)  # line 54 of 80
+step_55 <- round(sqrt(55 * 17), 3)  # line 55 of 80
+step_56 <- round(sqrt(56 * 17), 0)  # line 56 of 80
+step_57 <- round(sqrt(57 * 17), 1)  # line 57 of 80
+step_58 <- round(sqrt(58 * 17), 2)  # line 58 of 80
+step_59 <- round(sqrt(59 * 17), 3)  # line 59 of 80
+step_60 <- round(sqrt(60 * 17), 0)  # line 60 of 80
+step_61 <- round(sqrt(61 * 17), 1)  # line 61 of 80
+step_62 <- round(sqrt(62 * 17), 2)  # line 62 of 80
+step_63 <- round(sqrt(63 * 17), 3)  # line 63 of 80
+step_64 <- round(sqrt(64 * 17), 0)  # line 64 of 80
+step_65 <- round(sqrt(65 * 17), 1)  # line 65 of 80
+step_66 <- round(sqrt(66 * 17), 2)  # line 66 of 80
+step_67 <- round(sqrt(67 * 17), 3)  # line 67 of 80
+step_68 <- round(sqrt(68 * 17), 0)  # line 68 of 80
+step_69 <- round(sqrt(69 * 17), 1)  # line 69 of 80
+step_70 <- round(sqrt(70 * 17), 2)  # line 70 of 80
+step_71 <- round(sqrt(71 * 17), 3)  # line 71 of 80
+step_72 <- round(sqrt(72 * 17), 0)  # line 72 of 80
+step_73 <- round(sqrt(73 * 17), 1)  # line 73 of 80
+step_74 <- round(sqrt(74 * 17), 2)  # line 74 of 80
+step_75 <- round(sqrt(75 * 17), 3)  # line 75 of 80
+step_76 <- round(sqrt(76 * 17), 0)  # line 76 of 80
+step_77 <- round(sqrt(77 * 17), 1)  # line 77 of 80
+step_78 <- round(sqrt(78 * 17), 2)  # line 78 of 80
+step_79 <- round(sqrt(79 * 17), 3)  # line 79 of 80
+step_80 <- round(sqrt(80 * 17), 0)  # line 80 of 80
+```

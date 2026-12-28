@@ -12,3 +12,12 @@ out/
 dashboard/
 *_files/
 scratch/
+
+# Local development database, uploads and seed output.
+server/dev/node_modules/
+server/dev/.data/
+
+# Class lists and downloaded student work never belong in this public repo.
+roster*.csv
+submissions/
+!server/dev/example-roster.csv

@@ -22,8 +22,13 @@ const rateWindowMinutes = (): number => Number(process.env.RATE_WINDOW_MINUTES ?
 export interface RequestContext {
     /** Course the bearer token resolved to. Scopes every lookup below. */
     course: string;
-    /** Normalized, self-reported GitHub username from the X-Tutor-Student header. */
+    /**
+     * Normalized GitHub username. Verified when it comes from a personal token,
+     * self-reported (the X-Tutor-Student header) when it comes with a class token.
+     */
     student: string;
+    /** Set only for personal tokens. Anything that counts for a grade requires it. */
+    personId?: number;
 }
 
 /**
@@ -156,6 +161,18 @@ export function buildServer(ctx: RequestContext): McpServer {
                         message:
                             'No reference solution is loaded for that task ID. Ask the student to check the `#| task:` marker in their notebook.',
                         known_tasks_in_notebook: nearby,
+                    },
+                    true
+                );
+            }
+
+            if (task.kind === 'homework') {
+                return textResult(
+                    {
+                        error: 'homework_task',
+                        task_id: taskId,
+                        message:
+                            'This is a homework exercise, so its solution is not available here. Help the student from their own code alone. They hand in the homework in the course portal.',
                     },
                     true
                 );

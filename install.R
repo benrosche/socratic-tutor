@@ -126,8 +126,9 @@ tutor_check <- function(dir = NULL, quiet = FALSE) {
   txt <- rawToChar(resp$content)
 
   if (resp$status_code == 401) {
-    say("The server rejected the class token (401).\n",
-        "  Check the token your instructor gave you and run install_tutor() again.")
+    say("The server rejected the token (401).\n",
+        "  If your course has a portal, create a new install command there and run it.\n",
+        "  Otherwise check the token your instructor gave you and run install_tutor() again.")
     return(invisible(list(ok = FALSE, reason = "bad-token")))
   }
   if (resp$status_code == 400) {
@@ -181,7 +182,7 @@ install_tutor <- function(token,
   }
 
   if (missing(token) || !nzchar(trimws(token))) {
-    stop("A class token is required. Your instructor gives this out.\n",
+    stop("A token is required. You get it from your course portal or your instructor.\n",
          "  install_tutor(token = \"...\", student = \"your-github-username\")",
          call. = FALSE)
   }
@@ -190,7 +191,8 @@ install_tutor <- function(token,
          "  install_tutor(token = \"...\", student = \"your-github-username\")",
          call. = FALSE)
   }
-  if (!grepl("^https://", url)) {
+  # Plain http is only for trying the server on your own computer.
+  if (!grepl("^https://|^http://(localhost|127\\.0\\.0\\.1)(:|/|$)", url)) {
     stop("The server url must start with https://", call. = FALSE)
   }
   if (grepl("REPLACE-ME", url)) {
@@ -316,7 +318,7 @@ uninstall_tutor <- function(dir = NULL) {
 # reads exactly like a failed install. Say what to do next.
 message(
   "\nSocratic Tutor installer loaded. Nothing has been installed yet.\n",
-  "\nRun this, with the class token your instructor gave you:\n",
+  "\nRun this, with the token from your course portal or your instructor:\n",
   "\n    install_tutor(token = \"paste-the-token\", student = \"your-github-username\")\n",
   "\nAlready installed? Check it with  tutor_check()  —  remove it with  uninstall_tutor()\n"
 )

@@ -1,0 +1,619 @@
+/**
+ * All portal queries. Every function that touches a record takes the course (or an
+ * assignment and person already looked up within it), so a page cannot reach
+ * another course by accident.
+ */
+import type pg from 'pg';
+import { getPool, hashToken } from '../db.js';
+import type { Account } from './identity.js';
+import { sameWork, type ParsedExercise } from './homework.js';
+import { randomToken, sha256 } from './security.js';
+import { isPast } from './time.js';
+
+export type Role = 'student' | 'instructor' | 'owner';
+
+export interface Person {
+    id: number;
+    course: string;
+    /** Empty until the roster has their username. Never empty for someone signed in. */
+    github: string;
+    name: string;
+    role: Role;
+    section: string;
+}
+
+export interface Assignment {
+    id: number;
+    course: string;
+    slug: string;
+    title: string;
+    opens_at: Date;
+    due_at: Date;
+    closes_at: Date;
+}
+
+export interface Extension {
+    person_id: number;
+    assignment_id: number;
+    due_at: Date | null;
+    excused: boolean;
+}
+
+export type Status = 'open' | 'follow_up' | 'submitted' | 'accepted';
+
+export interface ExerciseState {
+    person_id: number;
+    assignment_id: number;
+    task_id: string;
+    status: Status;
+    answered_at: Date | null;
+    accepted_by: string | null;
+    work: string | null;
+}
+
+export interface Submission {
+    id: number;
+    assignment_id: number;
+    person_id: number;
+    filename: string;
+    bytes: number;
+    sha256: string;
+    storage_key: string;
+    received_at: Date;
+}
+
+const PERSON = `p.id::int, p.course, coalesce(p.github, '') as github, p.name, p.role, p.section`;
+const ASSIGNMENT = 'a.id::int, a.course, a.slug, a.title, a.opens_at, a.due_at, a.closes_at';
+const SUBMISSION = `s.id::int, s.assignment_id::int, s.person_id::int, s.filename, s.bytes::int,
+                    s.sha256, s.storage_key, s.received_at`;
+
+async function many<T extends pg.QueryResultRow>(sql: string, params: unknown[] = []): Promise<T[]> {
+    return (await getPool().query<T>(sql, params)).rows;
+}
+
+async function transaction<T>(work: (db: pg.PoolClient) => Promise<T>): Promise<T> {
+    const db = await getPool().connect();
+    try {
+        await db.query('begin');
+        const result = await work(db);
+        await db.query('commit');
+        return result;
+    } catch (err) {
+        await db.query('rollback').catch(() => {});
+        throw err;
+    } finally {
+        db.release();
+    }
+}
+
+// --- SIGN-IN AND SESSIONS ----------------------------------------------------
+
+const SESSION_DAYS = 14;
+
+/**
+ * Ties a GitHub account to its roster entries and returns them. A username is
+ * trusted only until its first sign-in. From then on the account number decides,
+ * so whoever later takes over a freed username does not inherit the records.
+ */
+export async function claimRosterEntries(login: string, githubId: number): Promise<Person[]> {
+    await getPool().query(
+        `update people p set github_id = $2
+         where p.github = $1 and p.github_id is null and p.active
+           and not exists (select 1 from people o where o.course = p.course and o.github_id = $2)`,
+        [login, githubId]
+    );
+    return peopleForAccount(githubId);
+}
+
+/** The active roster entries of an account, one per course that is still running. */
+export async function peopleForAccount(githubId: number): Promise<Person[]> {
+    return many<Person>(
+        `select ${PERSON} from people p join courses c on c.course = p.course and c.active
+         where p.github_id = $1 and p.active order by p.course`,
+        [githubId]
+    );
+}
+
+export async function createSession(account: Account, now: Date): Promise<string> {
+    const id = randomToken();
+    await getPool().query('delete from sessions where expires_at < $1', [now]);
+    await getPool().query(
+        `insert into sessions (id_hash, github, github_id, created_at, expires_at)
+         values ($1, $2, $3, $4, $4::timestamptz + interval '${SESSION_DAYS} days')`,
+        [sha256(id), account.login, account.id, now]
+    );
+    return id;
+}
+
+export async function sessionAccount(id: string, now: Date): Promise<Account | null> {
+    const [row] = await many<{ github: string; github_id: string }>(
+        'select github, github_id from sessions where id_hash = $1 and expires_at > $2',
+        [sha256(id), now]
+    );
+    return row ? { login: row.github, id: Number(row.github_id) } : null;
+}
+
+export async function deleteSession(id: string): Promise<void> {
+    await getPool().query('delete from sessions where id_hash = $1', [sha256(id)]);
+}
+
+// --- PERSONAL TOKENS -----------------------------------------------------------
+
+/** Creates a token, replacing the person's previous one. The only time it is readable. */
+export async function issueToken(personId: number): Promise<string> {
+    const token = `pt-${randomToken(24)}`;
+    await getPool().query(
+        `insert into personal_tokens (person_id, token_hash) values ($1, $2)
+         on conflict (person_id) do update
+           set token_hash = excluded.token_hash, created_at = now(), last_used_at = null`,
+        [personId, hashToken(token)]
+    );
+    return token;
+}
+
+export async function tokenInfo(personId: number): Promise<{ created_at: Date; last_used_at: Date | null } | null> {
+    const [row] = await many<{ created_at: Date; last_used_at: Date | null }>(
+        'select created_at, last_used_at from personal_tokens where person_id = $1',
+        [personId]
+    );
+    return row ?? null;
+}
+
+export async function personForToken(token: string): Promise<Person | null> {
+    const [person] = await many<Person>(
+        `select ${PERSON} from personal_tokens t
+         join people p on p.id = t.person_id and p.active
+         join courses c on c.course = p.course and c.active
+         where t.token_hash = $1`,
+        [hashToken(token)]
+    );
+    if (!person) return null;
+    await getPool().query('update personal_tokens set last_used_at = now() where person_id = $1', [person.id]);
+    return person;
+}
+
+export async function revokeToken(actor: Person, person: Person): Promise<void> {
+    await getPool().query('delete from personal_tokens where person_id = $1', [person.id]);
+    await audit(getPool(), { course: person.course, actor, action: 'revoke_token', person });
+}
+
+// --- ROSTER ----------------------------------------------------------------------
+
+export interface RosterRow extends Person {
+    active: boolean;
+    signed_in: boolean;
+    has_token: boolean;
+    last_used_at: Date | null;
+}
+
+export async function roster(course: string): Promise<RosterRow[]> {
+    return many<RosterRow>(
+        `select ${PERSON}, p.active, p.github_id is not null as signed_in,
+                t.person_id is not null as has_token, t.last_used_at
+         from people p left join personal_tokens t on t.person_id = p.id
+         where p.course = $1 order by p.active desc, p.role, p.section, p.name, p.github`,
+        [course]
+    );
+}
+
+export async function students(course: string): Promise<Person[]> {
+    return many<Person>(
+        `select ${PERSON} from people p where p.course = $1 and p.role = 'student' and p.active
+         order by p.section, p.name, p.github`,
+        [course]
+    );
+}
+
+export async function findPerson(course: string, id: number): Promise<Person | null> {
+    return (await many<Person>(`select ${PERSON} from people p where p.course = $1 and p.id = $2`, [course, id]))[0] ?? null;
+}
+
+// --- ASSIGNMENTS -----------------------------------------------------------------
+
+export async function assignments(course: string): Promise<Assignment[]> {
+    return many<Assignment>(
+        `select ${ASSIGNMENT} from assignments a where a.course = $1 and a.type = 'homework' order by a.due_at, a.slug`,
+        [course]
+    );
+}
+
+export async function findAssignment(course: string, slug: string): Promise<Assignment | null> {
+    return (await many<Assignment>(
+        `select ${ASSIGNMENT} from assignments a where a.course = $1 and a.slug = $2 and a.type = 'homework'`,
+        [course, slug]
+    ))[0] ?? null;
+}
+
+export interface Exercise {
+    assignment_id: number;
+    task_id: string;
+    title: string;
+    starter: string;
+}
+
+export async function exercises(assignmentIds: number[]): Promise<Exercise[]> {
+    return many<Exercise>(
+        `select assignment_id::int, task_id, title, starter from assignment_exercises
+         where assignment_id = any($1) order by assignment_id, position`,
+        [assignmentIds]
+    );
+}
+
+export async function homeworkTaskIds(course: string): Promise<string[]> {
+    const rows = await many<{ task_id: string }>(
+        `select e.task_id from assignment_exercises e join assignments a on a.id = e.assignment_id where a.course = $1`,
+        [course]
+    );
+    return rows.map((r) => r.task_id);
+}
+
+/** Creates a homework, or updates one that exists. */
+export async function saveHomework(h: {
+    course: string;
+    slug: string;
+    title: string;
+    opensAt: Date;
+    dueAt: Date;
+    closesAt: Date;
+    exercises: ParsedExercise[];
+}): Promise<void> {
+    await transaction(async (db) => {
+        const { rows } = await db.query<{ id: string }>(
+            `insert into assignments (course, slug, type, title, opens_at, due_at, closes_at)
+             values ($1, $2, 'homework', $3, $4, $5, $6)
+             on conflict (course, slug) do update
+               set title = excluded.title, opens_at = excluded.opens_at,
+                   due_at = excluded.due_at, closes_at = excluded.closes_at
+             returning id`,
+            [h.course, h.slug, h.title, h.opensAt, h.dueAt, h.closesAt]
+        );
+        const id = rows[0].id;
+        const ids = h.exercises.map((e) => e.taskId);
+
+        // Dropping an exercise somebody has answered would silently hide their work.
+        const { rows: answered } = await db.query<{ task_id: string }>(
+            'select distinct task_id from exercise_status where assignment_id = $1 and not (task_id = any($2))',
+            [id, ids]
+        );
+        if (answered.length > 0) {
+            throw new Error(`Students have already answered ${answered.map((r) => r.task_id).join(', ')}, which this file no longer contains. Nothing was changed.`);
+        }
+
+        await db.query('delete from assignment_exercises where assignment_id = $1', [id]);
+        for (const [i, e] of h.exercises.entries()) {
+            await db.query(
+                'insert into assignment_exercises (assignment_id, task_id, position, title, starter) values ($1, $2, $3, $4, $5)',
+                [id, e.taskId, i + 1, e.title, e.text]
+            );
+        }
+        // In case the solutions were loaded first.
+        await db.query(`update tasks set kind = 'homework' where course = $1 and task_id = any($2)`, [h.course, ids]);
+    });
+}
+
+// --- WHERE STUDENTS STAND ----------------------------------------------------------
+
+export async function extensions(assignmentIds: number[], personId?: number): Promise<Extension[]> {
+    return many<Extension>(
+        `select person_id::int, assignment_id::int, due_at, excused from extensions
+         where assignment_id = any($1) and ($2::bigint is null or person_id = $2)`,
+        [assignmentIds, personId ?? null]
+    );
+}
+
+export async function exerciseStates(assignmentIds: number[], personId?: number): Promise<ExerciseState[]> {
+    return many<ExerciseState>(
+        `select e.person_id::int, e.assignment_id::int, e.task_id, e.status, e.answered_at,
+                coalesce(nullif(b.name, ''), b.github) as accepted_by, t.work
+         from exercise_status e
+         left join people b on b.id = e.accepted_by
+         left join turns t on t.id = e.turn_id
+         where e.assignment_id = any($1) and ($2::bigint is null or e.person_id = $2)`,
+        [assignmentIds, personId ?? null]
+    );
+}
+
+/** When work starts to count as late for one student. An extension never shortens the deadline. */
+export function dueFor(a: Assignment, ext: Extension | undefined): Date {
+    return ext?.due_at && ext.due_at > a.due_at ? ext.due_at : a.due_at;
+}
+
+export interface Summary {
+    total: number;
+    /** Exercises with an answer or accepted by staff. */
+    done: number;
+    accepted: number;
+    late: boolean;
+    excused: boolean;
+    extendedTo: Date | null;
+}
+
+/**
+ * "Late" is worked out here rather than stored, so granting an extension after the
+ * fact clears the mark by itself.
+ */
+export function summarize(a: Assignment, all: Exercise[], states: ExerciseState[], ext: Extension | undefined): Summary {
+    const due = dueFor(a, ext);
+    const relevant = states.filter((s) => all.some((e) => e.task_id === s.task_id));
+    return {
+        total: all.length,
+        done: relevant.filter((s) => s.status !== 'open').length,
+        accepted: relevant.filter((s) => s.status === 'accepted').length,
+        late: relevant.some((s) => s.status !== 'open' && s.answered_at !== null && isPast(s.answered_at, due)),
+        excused: ext?.excused ?? false,
+        extendedTo: due > a.due_at ? due : null,
+    };
+}
+
+/** Every student by every homework: the staff table and its JSON twin. */
+export async function classTable(course: string): Promise<{
+    homework: Assignment[];
+    rows: { person: Person; cells: Summary[] }[];
+}> {
+    const [homework, people] = await Promise.all([assignments(course), students(course)]);
+    const ids = homework.map((a) => a.id);
+    const [allExercises, states, exts] = await Promise.all([exercises(ids), exerciseStates(ids), extensions(ids)]);
+
+    const rows = people.map((person) => ({
+        person,
+        cells: homework.map((a) =>
+            summarize(
+                a,
+                allExercises.filter((e) => e.assignment_id === a.id),
+                states.filter((s) => s.assignment_id === a.id && s.person_id === person.id),
+                exts.find((x) => x.assignment_id === a.id && x.person_id === person.id)
+            )
+        ),
+    }));
+    return { homework, rows };
+}
+
+// --- SUBMISSIONS -----------------------------------------------------------------
+
+/** Submissions of one assignment, newest first. For one person, or everyone. */
+export async function submissions(assignmentId: number, personId?: number): Promise<(Submission & Person & { person_id: number })[]> {
+    return many(
+        `select coalesce(p.github, '') as github, p.name, p.role, p.section, p.course, ${SUBMISSION}
+         from submissions s join people p on p.id = s.person_id
+         where s.assignment_id = $1 and ($2::bigint is null or s.person_id = $2)
+         order by s.received_at desc, s.id desc`,
+        [assignmentId, personId ?? null]
+    );
+}
+
+/** One submission within a course. The caller decides whether the viewer may see it. */
+export async function findSubmission(course: string, id: number): Promise<{ submission: Submission; assignment: Assignment; person: Person } | null> {
+    const [submission] = await many<Submission>(
+        `select ${SUBMISSION} from submissions s join assignments a on a.id = s.assignment_id
+         where s.id = $1 and a.course = $2`,
+        [id, course]
+    );
+    if (!submission) return null;
+    const [assignment] = await many<Assignment>(`select ${ASSIGNMENT} from assignments a where a.id = $1`, [submission.assignment_id]);
+    const person = await findPerson(course, submission.person_id);
+    return person ? { submission, assignment, person } : null;
+}
+
+/**
+ * Records an uploaded file and marks its answered exercises as submitted.
+ *
+ * An answer that did not change keeps its original time, so re-uploading the file
+ * on Friday to fix one exercise does not make the other three late. Accepted
+ * exercises stay accepted, and an exercise missing from the new file keeps the
+ * answer handed in before.
+ */
+export async function recordUpload(u: {
+    assignment: Assignment;
+    person: Person;
+    filename: string;
+    data: Buffer;
+    storageKey: string;
+    receivedAt: Date;
+    answered: ParsedExercise[];
+}): Promise<number> {
+    return transaction(async (db) => {
+        // One upload per person at a time, so a double click cannot interleave.
+        await db.query('select 1 from people where id = $1 for update', [u.person.id]);
+
+        const { rows } = await db.query<{ id: number }>(
+            `insert into submissions (assignment_id, person_id, filename, bytes, sha256, storage_key, received_at)
+             values ($1, $2, $3, $4, $5, $6, $7) returning id::int`,
+            [u.assignment.id, u.person.id, u.filename, u.data.length, sha256(u.data), u.storageKey, u.receivedAt]
+        );
+        const submissionId = rows[0].id;
+
+        const { rows: before } = await db.query<{ task_id: string; status: Status; work: string | null }>(
+            `select e.task_id, e.status, t.work from exercise_status e left join turns t on t.id = e.turn_id
+             where e.person_id = $1 and e.assignment_id = $2`,
+            [u.person.id, u.assignment.id]
+        );
+
+        for (const exercise of u.answered) {
+            const old = before.find((b) => b.task_id === exercise.taskId);
+            if (old?.status === 'accepted') continue;
+            if (old && old.status !== 'open' && sameWork(old.work ?? '', exercise.text)) continue;
+
+            const { rows: turn } = await db.query<{ id: string }>(
+                `insert into turns (person_id, assignment_id, task_id, source, work, submission_id, created_at)
+                 values ($1, $2, $3, 'upload', $4, $5, $6) returning id`,
+                [u.person.id, u.assignment.id, exercise.taskId, exercise.text, submissionId, u.receivedAt]
+            );
+            await db.query(
+                `insert into exercise_status (person_id, assignment_id, task_id, status, turn_id, answered_at, updated_at)
+                 values ($1, $2, $3, 'submitted', $4, $5, $5)
+                 on conflict (person_id, assignment_id, task_id) do update
+                   set status = 'submitted', turn_id = excluded.turn_id,
+                       answered_at = excluded.answered_at, updated_at = excluded.updated_at`,
+                [u.person.id, u.assignment.id, exercise.taskId, turn[0].id, u.receivedAt]
+            );
+        }
+        return submissionId;
+    });
+}
+
+// --- STAFF ACTIONS -----------------------------------------------------------------
+
+async function audit(
+    db: pg.Pool | pg.PoolClient,
+    e: { course: string; actor: Person | null; action: string; person?: Person; assignment?: Assignment; detail?: unknown }
+): Promise<void> {
+    await db.query(
+        `insert into audit_log (course, actor_id, action, person_id, assignment_id, detail) values ($1, $2, $3, $4, $5, $6)`,
+        [e.course, e.actor?.id ?? null, e.action, e.person?.id ?? null, e.assignment?.id ?? null, JSON.stringify(e.detail ?? {})]
+    );
+}
+
+/** Sets a new deadline (null removes it) and whether the homework is excused. */
+export async function setExtension(
+    actor: Person, person: Person, assignment: Assignment, change: { dueAt?: Date | null; excused?: boolean }
+): Promise<void> {
+    if (change.dueAt && change.dueAt > assignment.closes_at) throw new Error('An extension cannot go past the closing time.');
+    await transaction(async (db) => {
+        await db.query(
+            `insert into extensions (person_id, assignment_id) values ($1, $2) on conflict do nothing`,
+            [person.id, assignment.id]
+        );
+        await db.query(
+            `update extensions set due_at = case when $3 then $4 else due_at end,
+                    excused = coalesce($5, excused), updated_by = $6, updated_at = now()
+             where person_id = $1 and assignment_id = $2`,
+            [person.id, assignment.id, change.dueAt !== undefined, change.dueAt ?? null, change.excused ?? null, actor.id]
+        );
+        await audit(db, { course: person.course, actor, action: 'extension', person, assignment, detail: change });
+    });
+}
+
+/** Accepts or reopens exercises. Reopening means the student has to hand in again. */
+export async function setStatus(
+    actor: Person, person: Person, assignment: Assignment, taskIds: string[], status: 'accepted' | 'open'
+): Promise<void> {
+    const accepted = status === 'accepted';
+    await transaction(async (db) => {
+        await db.query('select 1 from people where id = $1 for update', [person.id]);
+        for (const taskId of taskIds) {
+            await db.query(
+                `insert into exercise_status (person_id, assignment_id, task_id, status, accepted_by, accepted_at)
+                 values ($1, $2, $3, $4, $5, $6)
+                 on conflict (person_id, assignment_id, task_id) do update
+                   set status = excluded.status, accepted_by = excluded.accepted_by,
+                       accepted_at = excluded.accepted_at, updated_at = now()
+                   where exercise_status.status <> excluded.status`,
+                [person.id, assignment.id, taskId, status, accepted ? actor.id : null, accepted ? new Date() : null]
+            );
+        }
+        await audit(db, { course: person.course, actor, action: accepted ? 'accept' : 'reopen', person, assignment, detail: { taskIds } });
+    });
+}
+
+export interface RosterEntry {
+    /** At least one of the two is given. */
+    email: string | null;
+    github: string | null;
+    name: string;
+    section: string;
+    /** Null when the file does not say: new people become students, others keep their role. */
+    role: Role | null;
+}
+
+/**
+ * Adds and updates people. An entry is matched by email, or else by GitHub username,
+ * so usernames can be filled in later without creating anyone twice. Empty fields
+ * keep what is stored. Never deletes: with `deactivateMissing`, people no longer
+ * listed lose access and their work stays.
+ */
+export async function saveRoster(course: string, entries: RosterEntry[], deactivateMissing: boolean): Promise<{
+    added: number; updated: number; missing: string[];
+}> {
+    return transaction(async (db) => {
+        const { rows: existing } = await db.query<{ id: string; email: string | null; github: string | null; name: string; role: Role; active: boolean }>(
+            'select id, email, github, name, role, active from people where course = $1 for update', [course]
+        );
+        const seen = new Set<string>();
+        let added = 0;
+
+        for (const e of entries) {
+            const byEmail = e.email ? existing.find((p) => p.email === e.email) : undefined;
+            const byGithub = e.github ? existing.find((p) => p.github === e.github) : undefined;
+            if (byEmail && byGithub && byEmail !== byGithub) {
+                throw new Error(`${e.github} already belongs to ${byGithub.name || byGithub.email || 'someone else'}, not to ${e.email}. Nothing was changed.`);
+            }
+            // The same username under a different email is a different person.
+            if (!byEmail && byGithub?.email && e.email) {
+                throw new Error(`${e.github} is already listed with the email ${byGithub.email}, not ${e.email}. Nothing was changed.`);
+            }
+            const known = byEmail ?? byGithub;
+            if (!known) {
+                await db.query(
+                    `insert into people (course, email, github, name, section, role) values ($1, $2, $3, $4, $5, $6)`,
+                    [course, e.email, e.github, e.name, e.section, e.role ?? 'student']
+                );
+                added++;
+                continue;
+            }
+            seen.add(known.id);
+            // A corrected username belongs to another account, so the old account is
+            // let go and the new one is tied in at its first sign-in.
+            await db.query(
+                `update people set email = coalesce($2, email), github = coalesce($3, github),
+                        github_id = case when $3::text is null or $3 = github then github_id end,
+                        name = coalesce(nullif($4, ''), name), section = coalesce(nullif($5, ''), section),
+                        role = coalesce($6, role), active = true
+                 where id = $1`,
+                [known.id, e.email, e.github, e.name, e.section, e.role]
+            );
+        }
+
+        const gone = existing.filter((p) => p.active && p.role !== 'owner' && !seen.has(p.id));
+        if (deactivateMissing) {
+            await db.query('update people set active = false where id = any($1)', [gone.map((p) => p.id)]);
+        }
+        await audit(db, { course, actor: null, action: 'import_roster', detail: { added, listed: entries.length, deactivated: deactivateMissing ? gone.length : 0 } });
+        return { added, updated: entries.length - added, missing: gone.map((p) => p.github ?? p.email ?? '') };
+    });
+}
+
+// --- FEEDBACK ------------------------------------------------------------------------
+
+export interface Feedback {
+    given_on: string;
+    /** Who it is addressed to. */
+    recipient: string;
+    body: string;
+    /** Null when the student did not give their name. */
+    name: string | null;
+}
+
+/** `author` is null for anonymous feedback, and then nothing about them is stored. */
+export async function saveFeedback(recipient: Person, author: Person | null, body: string, day: string): Promise<void> {
+    await getPool().query(
+        'insert into feedback (course, recipient_id, person_id, body, given_on) values ($1, $2, $3, $4, $5)',
+        [recipient.course, recipient.id, author?.id ?? null, body, day]
+    );
+}
+
+/**
+ * Feedback `reader` may see: owners all of it, anyone else only what is addressed to
+ * them. A null reader is the admin key, which is the owner's. Newest day first; within
+ * a day the order is alphabetical, so it does not tell who wrote when.
+ */
+export async function feedback(course: string, reader: Person | null, since?: string): Promise<Feedback[]> {
+    const onlyFor = reader === null || reader.role === 'owner' ? null : reader.id;
+    return many<Feedback>(
+        `select to_char(f.given_on, 'YYYY-MM-DD') as given_on, f.body,
+                coalesce(nullif(r.name, ''), r.github) as recipient, coalesce(nullif(p.name, ''), p.github) as name
+         from feedback f join people r on r.id = f.recipient_id left join people p on p.id = f.person_id
+         where f.course = $1 and ($2::bigint is null or f.recipient_id = $2)
+           and ($3::date is null or f.given_on >= $3)
+         order by f.given_on desc, f.body`,
+        [course, onlyFor, since ?? null]
+    );
+}
+
+/** The people students can address feedback to, owners first. */
+export async function staffOf(course: string): Promise<Person[]> {
+    return many<Person>(
+        `select ${PERSON} from people p where p.course = $1 and p.role in ('owner', 'instructor') and p.active
+         order by p.role desc, p.name, p.github`,
+        [course]
+    );
+}

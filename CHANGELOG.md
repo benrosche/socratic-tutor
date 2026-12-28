@@ -7,6 +7,19 @@ inspired by [Keep a Changelog](http://keepachangelog.com/).
 
 ### Added
 
+- **Course portal** at `/portal` (`server/src/portal/`): GitHub sign-in limited to a
+  roster, homework upload with receipts and deadlines, personal tutor tokens with a
+  finished install command, anonymous feedback, a staff page, and an admin API with its
+  own key. Off unless configured. Existing class tokens, tools, and the dashboard are
+  unchanged. The schema change only adds tables and a `kind` column on `tasks`.
+
+- **Homework solutions stay on the server.** `get_task_context` refuses tasks of kind
+  `homework`, which the loader sets for notebooks named `*_homework`.
+
+- **`npm run dev:db` and `npm run dev:portal`**: a local Postgres without Docker and a
+  practice portal with invented people. **`npm run dev:selection-test`** checks whether
+  Positron's assistant passes selected code to a tool unchanged.
+
 - **`npm run verify`** (`server/src/verify.ts`). Compares the `#| task:` markers in
   the notebooks students open against the `tasks` rows loaded for a course, and
   exits non-zero listing any marker with no solution behind it. This is the one

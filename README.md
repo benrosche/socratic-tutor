@@ -355,6 +355,82 @@ dashboard can be filtered by course.
 
 ---
 
+## The course portal
+
+An optional part of the same server, at `/portal`. Students sign in with GitHub,
+hand in homework, get their personal tutor token inside a finished install command,
+and leave feedback. Staff see who handed in what, download files, accept or reopen
+exercises, and grant extensions. A server without the settings below answers 503 on
+`/portal` and otherwise works as described in the rest of this README.
+
+### Try it on your own computer
+
+No Docker, no GitHub app, invented people only. From `server/`, in two terminals:
+
+```bash
+npm install
+npm run dev:db        # a local Postgres on port 5433; leave it running
+npm run dev:portal    # http://localhost:3000/portal   (-- --reset starts over)
+```
+
+The practice sign-in lives in `server/dev/`, which is not part of the deployed image.
+
+### Settings
+
+| Variable | Value |
+|---|---|
+| `PORTAL_URL` | The one address students use, e.g. `https://courses.example.com` |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From a GitHub OAuth app whose callback URL is `<PORTAL_URL>/portal` |
+| `UPLOAD_DIR` | A folder on a mounted **volume**, e.g. `/data/uploads`. Anywhere else, the next deploy deletes the students' files |
+| `ADMIN_API_KEY` | Optional, at least 32 random characters. Enables the admin API |
+
+Run `npm run migrate` **before** deploying a new version. It only adds things.
+
+### Roster and homework
+
+```bash
+npm run roster -- path/to/roster.csv --course stats-2027-spring
+npm run add-homework -- path/to/01_topic_homework.qmd --course stats-2027-spring \
+    --opens "2027-01-22 08:00" --due "2027-01-28 23:59"
+```
+
+Both take `--dry-run`. The roster has the columns `email,github,name,section,role`
+(student, instructor, or owner). The section is optional and only filters the staff
+page and downloads. People are matched by email, so GitHub usernames can
+be added later. **Never keep the file in this repository.** Give `add-homework` the
+student version of the file, without solutions: it reads the exercise IDs from it and
+uses its text to recognize exercises left blank.
+
+Deadlines are Abu Dhabi time and include the whole last minute. Homework closes on the
+Sunday after the deadline. In between, work is accepted and marked late, unless the
+student has an extension. Solutions of notebooks named `*_homework` are never sent to
+a student's computer.
+
+### Admin API
+
+Under `/api/admin/courses/<course>/`, with `Authorization: Bearer <ADMIN_API_KEY>`:
+
+| Request | Returns |
+|---|---|
+| `GET assignments` | Homework with its dates |
+| `GET status` | Every student by every homework |
+| `GET submissions?assignment=<slug>` | Uploaded files: who, when, late or not |
+| `GET submissions/<id>/file` | One file |
+| `GET assignments/<slug>/download?section=<section>` | A zip of the newest files |
+| `GET feedback?since=YYYY-MM-DD` | All student feedback, with whom it is for |
+| `GET roster`, `POST roster` (`text/csv`) | The class list |
+
+### Who can see what
+
+Students reach only their own records. Instructors see all submissions of their
+course. Owners also manage people and tokens. Students address feedback to one staff
+member: owners read all of it, instructors only their own. It is anonymous unless the
+student adds their name: only the text, the date, and the recipient are stored.
+A personal token proves who is asking, a class token does not, so a class token can
+never hand in homework.
+
+---
+
 ## Solution file format
 
 A ready-to-edit starter notebook lives at
@@ -569,17 +645,17 @@ The escalation counter is SQL, so the suite runs against a real Postgres rather
 than a mock — testing it against a fake would test the fake.
 
 ```bash
-docker run -d --name tutor-test-pg -e POSTGRES_PASSWORD=test \
-  -e POSTGRES_DB=tutor_test -p 5433:5432 postgres:16-alpine
-
 cd server
+npm run dev:db        # in a second terminal; or any Postgres of your own
 DATABASE_URL=postgresql://postgres:test@127.0.0.1:5433/tutor_test npm test
 ```
 
-45 tests: 14 over the Quarto parser (no database needed) and 31 covering auth and
-identity handling, the connection diagnostic, solution lookup, escalation
+The tutor's tests cover the Quarto parser, auth and identity handling, the connection diagnostic, solution lookup, escalation
 (including that it increments across *independent* requests — the "student opened a
 fresh chat" case), event logging, per-student rate limiting, and course isolation.
+The portal's tests (`portal.test.ts`) cover sign-in, who can reach which records,
+tokens and roles, deadlines in Abu Dhabi time, uploads, feedback, and the admin API.
+They use a second database, `<name>_portal`, which they create themselves.
 
 The suite `TRUNCATE`s its tables, so it refuses to run unless the database name
 contains `test`. Point it at your Railway database and it aborts with the password

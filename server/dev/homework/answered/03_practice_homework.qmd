@@ -1,0 +1,44 @@
+---
+title: "Practice homework 3"
+---
+
+Write your answers here, then upload this file in the course portal.
+
+```{r}
+#| label: load-packages
+#| task: 03_practice_homework
+library(tidyverse)
+```
+
+# 1. Count the cars `{03_practice_homework-1}`
+
+**REPEAT.** How many rows does the `mtcars` data have?
+
+```{r}
+#| task: 03_practice_homework-1
+
+nrow(mtcars)
+```
+
+# 2. Repair the code `{03_practice_homework-2}`
+
+**FIND THE ERROR.** This should give the average of `mpg`. Correct it.
+
+```{r}
+#| task: 03_practice_homework-2
+
+mean(mtcars$mpg)
+```
+
+# 3. Explain the result `{03_practice_homework-3}`
+
+**INTERPRET.** Run the chunk. In one sentence, why is the mean larger than the median?
+
+```{r}
+#| task: 03_practice_homework-3
+
+mean(c(1, 2, 3, 30))
+median(c(1, 2, 3, 30))
+```
+
+Your answer: The value 30 pulls the mean up, but not the median.

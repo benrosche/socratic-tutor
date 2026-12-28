@@ -1,0 +1,139 @@
+/**
+ * The portal on your own computer, with invented people and homework.
+ *
+ *   npm run dev:db        in one terminal, leave it running
+ *   npm run dev:portal    in another, then open http://localhost:3000/portal
+ *
+ * Instead of GitHub, a page asks which invented person you want to be. That page is
+ * a way around the sign-in, so it exists only in this folder, which is not part of
+ * the deployed image, and it refuses any database that is not on this computer.
+ *
+ * --reset starts over with fresh dates.
+ */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+
+const DATABASE_URL = process.env.DEV_DATABASE_URL ?? 'postgresql://postgres:test@127.0.0.1:5433/tutor_dev';
+const db = new URL(DATABASE_URL);
+if (!['127.0.0.1', 'localhost'].includes(db.hostname) || !db.pathname.endsWith('_dev') || process.env.RAILWAY_ENVIRONMENT) {
+    console.error('Refusing to start: this practice server only works with a local database whose name ends in _dev.');
+    process.exit(1);
+}
+process.env.DATABASE_URL = DATABASE_URL;
+process.env.DASHBOARD_PASSWORD ??= 'practice';
+
+const { createApp } = await import('../dist/app.js');
+const { closePool, getPool, upsertCourse, upsertTask } = await import('../dist/db.js');
+const { SCHEMA_SQL } = await import('../dist/schema.js');
+const data = await import('../dist/portal/data.js');
+const { readHomeworkFile } = await import('../dist/portal/homework.js');
+const { parseRoster } = await import('../dist/portal/roster.js');
+const { folderStorage } = await import('../dist/portal/storage.js');
+const { sundayNight, toLocalInput, parseLocal } = await import('../dist/portal/time.js');
+const { acceptUpload } = await import('../dist/portal/upload.js');
+const { html, page } = await import('../dist/portal/html.js');
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT ?? 3000);
+const origin = `http://localhost:${PORT}`;
+const COURSE = 'practice-course';
+const ADMIN_KEY = 'practice-admin-key-not-a-secret-0000';
+const storage = folderStorage(path.join(here, '.data', 'uploads'));
+
+// --- invented data ------------------------------------------------------------
+
+const DAY = 24 * 60 * 60_000;
+const now = new Date();
+
+/** Thursday 11:59 PM, `weeks` from the one this week's work is due. */
+function thursday(weeks) {
+    const sunday = sundayNight(now);
+    return new Date(sunday.getTime() - 3 * DAY + weeks * 7 * DAY);
+}
+
+async function seed() {
+    await upsertCourse(COURSE, 'practice-class-token');
+    await data.saveRoster(COURSE, parseRoster(await fs.readFile(path.join(here, 'example-roster.csv'), 'utf8')), false);
+    await upsertTask({ course: COURSE, taskId: '01_practice_lab-1', notebook: '01_practice_lab', title: 'A lab exercise', solution: 'sum(1:10)' });
+
+    // One closed homework, and two whose deadlines lie around today.
+    const plan = [[1, -1], [2, 0], [3, 1]];
+    const answered = await fs.readFile(path.join(here, 'homework', 'answered', '03_practice_homework.qmd'), 'utf8');
+    const people = await data.students(COURSE);
+
+    for (const [n, week] of plan) {
+        const slug = `0${n}_practice_homework`;
+        const dueAt = thursday(week);
+        const homework = readHomeworkFile(`${slug}.qmd`, await fs.readFile(path.join(here, 'homework', `${slug}.qmd`), 'utf8'));
+        const opensAt = parseLocal(`${toLocalInput(new Date(dueAt.getTime() - 13 * DAY)).slice(0, 10)}T08:00`);
+        await data.saveHomework({ course: COURSE, ...homework, opensAt, dueAt, closesAt: sundayNight(dueAt) });
+        const assignment = await data.findAssignment(COURSE, slug);
+
+        const full = answered.replaceAll('03_practice', `0${n}_practice`);
+        const partial = full.replace('nrow(mtcars)', '# Your code here');
+        // Ada is left alone in homework 3, so there is something to try.
+        const hours = n === 3 ? [] : [['demo-ada', full, -30], ['demo-bo', partial, -5], ['demo-dee', full, n === 1 ? 14 : -50]];
+        for (const [github, content, offset] of hours) {
+            const receivedAt = new Date(dueAt.getTime() + offset * 60 * 60_000);
+            if (receivedAt > now) continue;
+            await acceptUpload({
+                assignment, storage, receivedAt,
+                person: people.find((p) => p.github === github),
+                file: { originalname: `${slug}.qmd`, buffer: Buffer.from(content) },
+            });
+        }
+    }
+    const today = toLocalInput(now).slice(0, 10);
+    for (const person of await data.staffOf(COURSE)) {
+        await data.saveFeedback(person, null, person.role === 'owner'
+            ? 'More worked examples before the quiz would help.'
+            : 'The live coding is fast. Could we pause after each step?', today);
+    }
+}
+
+await getPool().query(SCHEMA_SQL);
+if (process.argv.includes('--reset')) {
+    await getPool().query(`truncate feedback, audit_log, exercise_status, turns, submissions, extensions,
+        assignment_exercises, assignments, personal_tokens, sessions, people, events, tasks, courses restart identity`);
+}
+if ((await data.assignments(COURSE)).length === 0) await seed();
+
+// --- the stand-in for GitHub -----------------------------------------------------
+
+const EXTRA = 'someone-not-on-the-list';
+const accountId = (login) => 1000 + [...login].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 1_000_000, 7);
+
+const app = express();
+app.get('/dev/sign-in', async (req, res) => {
+    const people = (await data.roster(COURSE)).filter((p) => p.github);
+    const link = (login, label) => html`<a class="card" href="/portal/callback?${new URLSearchParams({ code: login, state: String(req.query.state) }).toString()}">${label}</a>`;
+    res.type('html').send(page({
+        title: 'Practice sign-in',
+        body: html`<h1>Practice sign-in</h1><p>On the real portal, GitHub appears here. Who do you want to be?</p>
+            ${people.map((p) => link(p.github, `${p.name} (${p.role})`))}${link(EXTRA, 'Someone who is not on the course list')}`,
+    }));
+});
+app.use(createApp({
+    origin,
+    storage,
+    adminKey: ADMIN_KEY,
+    installer: path.resolve(here, '..', '..', 'install.R').replaceAll('\\', '/'),
+    now: () => new Date(),
+    identity: {
+        authorizeUrl: ({ state }) => `${origin}/dev/sign-in?state=${encodeURIComponent(state)}`,
+        fetchAccount: async ({ code }) => ({ login: code, id: accountId(code) }),
+    },
+}));
+
+const server = app.listen(PORT, '127.0.0.1', () => {
+    console.log(`\nPractice portal:  ${origin}/portal`);
+    console.log(`Homework to hand in as Ada:  ${path.join(here, 'homework', 'answered', '03_practice_homework.qmd')}`);
+    console.log(`Admin API key (practice only):  ${ADMIN_KEY}\nCtrl+C stops it.`);
+});
+server.on('error', (err) => {
+    console.error(err.code === 'EADDRINUSE' ? `Port ${PORT} is in use. Set PORT to another number.` : err);
+    process.exit(1);
+});
+process.on('SIGINT', () => server.close(() => closePool().then(() => process.exit(0))));

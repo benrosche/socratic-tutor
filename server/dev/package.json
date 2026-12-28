@@ -1,0 +1,9 @@
+{
+  "name": "tutor-dev-db",
+  "private": true,
+  "description": "A throwaway local Postgres for development. Kept out of the server package so the production image never downloads it.",
+  "type": "module",
+  "dependencies": {
+    "embedded-postgres": "18.4.0-beta.17"
+  }
+}

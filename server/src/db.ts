@@ -92,11 +92,16 @@ export interface TaskRow {
     notebook: string;
     title: string | null;
     solution: string;
+    /** 'homework' solutions must never leave the server. */
+    kind: string;
 }
 
 export async function getTask(course: string, taskId: string): Promise<TaskRow | null> {
     const { rows } = await getPool().query<TaskRow>(
-        'select task_id, notebook, title, solution from tasks where course = $1 and task_id = $2',
+        // Read through to_jsonb so a server deployed before `npm run migrate` still
+        // serves existing courses instead of failing on a missing column.
+        `select task_id, notebook, title, solution, coalesce(to_jsonb(t) ->> 'kind', 'lab') as kind
+         from tasks t where course = $1 and task_id = $2`,
         [course, taskId]
     );
     return rows[0] ?? null;
@@ -118,16 +123,18 @@ export async function upsertTask(t: {
     notebook: string;
     title: string;
     solution: string;
+    kind?: 'lab' | 'homework';
 }): Promise<void> {
     await getPool().query(
-        `insert into tasks (course, task_id, notebook, title, solution, updated_at)
-         values ($1, $2, $3, $4, $5, now())
+        `insert into tasks (course, task_id, notebook, title, solution, kind, updated_at)
+         values ($1, $2, $3, $4, $5, $6, now())
          on conflict (course, task_id) do update
            set notebook = excluded.notebook,
                title = excluded.title,
                solution = excluded.solution,
+               kind = excluded.kind,
                updated_at = now()`,
-        [t.course, t.taskId, t.notebook, t.title, t.solution]
+        [t.course, t.taskId, t.notebook, t.title, t.solution, t.kind ?? 'lab']
     );
 }
 

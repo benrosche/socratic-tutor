@@ -66,4 +66,159 @@ begin
         alter table events alter column course drop default;
     end if;
 end $$;
+
+-- --- COURSE PORTAL ---------------------------------------------------------
+-- Everything below is additive. Like tasks and events, these tables name their
+-- course without a foreign key to courses, so nothing about how existing courses
+-- are created, rotated or removed changes.
+
+-- 'homework' solutions are never sent to a student's computer.
+alter table tasks add column if not exists kind text not null default 'lab';
+
+-- The roster. The class list has emails first and GitHub usernames later, so a
+-- person is recognized by either. Without a username they cannot sign in yet.
+-- github_id is GitHub's permanent account number, filled in at the
+-- first sign-in: usernames can be renamed and then taken by someone else.
+create table if not exists people (
+    id         bigserial   primary key,
+    course     text        not null,
+    email      text,                      -- lowercased
+    github     text,                      -- normalized username
+    github_id  bigint,
+    name       text        not null default '',
+    role       text        not null default 'student' check (role in ('student', 'instructor', 'owner')),
+    section    text        not null default '',
+    active     boolean     not null default true,
+    created_at timestamptz not null default now(),
+    unique (course, github),
+    unique (course, email),
+    check (email is not null or github is not null)
+);
+create unique index if not exists people_course_github_id_idx
+    on people (course, github_id) where github_id is not null;
+
+-- One personal tutor token per person. Creating a new one replaces the old one.
+create table if not exists personal_tokens (
+    person_id    bigint      primary key references people (id),
+    token_hash   text        not null unique,
+    created_at   timestamptz not null default now(),
+    last_used_at timestamptz
+);
+
+-- due_at is when work starts to count as late, closes_at when nothing more is
+-- accepted. Both name the last minute that still counts (see portal/time.ts).
+create table if not exists assignments (
+    id         bigserial   primary key,
+    course     text        not null,
+    slug       text        not null,      -- homework: the notebook name
+    type       text        not null default 'homework' check (type in ('homework', 'hackathon')),
+    title      text        not null,
+    opens_at   timestamptz not null,
+    due_at     timestamptz not null,
+    closes_at  timestamptz not null,
+    created_at timestamptz not null default now(),
+    unique (course, slug),
+    check (opens_at < due_at and due_at <= closes_at)
+);
+
+-- Which exercises a homework consists of. Separate from tasks, which holds only
+-- exercises whose solution is loaded and is pruned by the loader. starter is the
+-- untouched text students receive, used to recognize an exercise left blank.
+create table if not exists assignment_exercises (
+    assignment_id bigint  not null references assignments (id),
+    task_id       text    not null,
+    position      integer not null,
+    title         text    not null default '',
+    starter       text    not null default '',
+    primary key (assignment_id, task_id)
+);
+
+create table if not exists extensions (
+    person_id     bigint      not null references people (id),
+    assignment_id bigint      not null references assignments (id),
+    due_at        timestamptz,
+    excused       boolean     not null default false,
+    updated_by    bigint      references people (id),
+    updated_at    timestamptz not null default now(),
+    primary key (person_id, assignment_id)
+);
+
+-- Uploaded files. The bytes live in file storage under storage_key.
+create table if not exists submissions (
+    id            bigserial   primary key,
+    assignment_id bigint      not null references assignments (id),
+    person_id     bigint      not null references people (id),
+    filename      text        not null,
+    bytes         bigint      not null,
+    sha256        text        not null,
+    storage_key   text        not null unique,
+    received_at   timestamptz not null
+);
+create index if not exists submissions_assignment_person_idx on submissions (assignment_id, person_id, received_at);
+
+-- Every answer to a homework exercise. Uploads write work; the tutor check will
+-- also write message, judgment and reply.
+create table if not exists turns (
+    id            bigserial   primary key,
+    person_id     bigint      not null references people (id),
+    assignment_id bigint      not null references assignments (id),
+    task_id       text        not null,
+    source        text        not null check (source in ('upload', 'tutor')),
+    work          text        not null default '',
+    message       text,
+    judgment      text,
+    reply         text,
+    submission_id bigint      references submissions (id),
+    created_at    timestamptz not null default now()
+);
+create index if not exists turns_person_assignment_idx on turns (person_id, assignment_id, task_id, id);
+
+create table if not exists exercise_status (
+    person_id     bigint      not null references people (id),
+    assignment_id bigint      not null references assignments (id),
+    task_id       text        not null,
+    status        text        not null default 'open' check (status in ('open', 'follow_up', 'submitted', 'accepted')),
+    attempts      integer     not null default 0,
+    turn_id       bigint      references turns (id),   -- the answer that counts
+    answered_at   timestamptz,                          -- when it arrived; decides "late"
+    accepted_by   bigint      references people (id),   -- null when the tutor accepted it
+    accepted_at   timestamptz,
+    updated_at    timestamptz not null default now(),
+    primary key (person_id, assignment_id, task_id)
+);
+
+-- A session belongs to a GitHub account, not to a person row: the roster is
+-- checked again on every request, so removing someone takes effect at once.
+create table if not exists sessions (
+    id_hash    text        primary key,
+    github     text        not null,
+    github_id  bigint      not null,
+    created_at timestamptz not null default now(),
+    expires_at timestamptz not null
+);
+
+-- Student feedback, addressed to one staff member. Owners read all of it,
+-- instructors only what is addressed to them. person_id is set only when the student chose to
+-- give their name. Only the day is kept: an exact time could be matched against
+-- sign-ins or uploads and would give an anonymous author away.
+create table if not exists feedback (
+    id         bigserial   primary key,
+    course     text        not null,
+    recipient_id bigint    not null references people (id),
+    person_id  bigint      references people (id),
+    body       text        not null,
+    given_on   date        not null
+);
+
+create table if not exists audit_log (
+    id            bigserial   primary key,
+    course        text        not null,
+    actor_id      bigint      references people (id),   -- null for the admin key
+    action        text        not null,
+    person_id     bigint      references people (id),
+    assignment_id bigint      references assignments (id),
+    detail        jsonb       not null default '{}',
+    at            timestamptz not null default now()
+);
+create index if not exists audit_log_course_at_idx on audit_log (course, at);
 `;

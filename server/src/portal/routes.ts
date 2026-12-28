@@ -1,0 +1,643 @@
+/** The portal's pages. Everything under /portal/c/:course requires a roster entry in that course. */
+import crypto from 'node:crypto';
+import express, { Router, type NextFunction, type Request, type Response } from 'express';
+import multer from 'multer';
+import { normalizeStudent } from '../usernames.js';
+import type { PortalConfig } from './config.js';
+import {
+    assignments, claimRosterEntries, classTable, createSession, deleteSession, dueFor, exercises, exerciseStates,
+    extensions, feedback, findAssignment, findPerson, findSubmission, issueToken, peopleForAccount, revokeToken,
+    roster, saveFeedback, sessionAccount, staffOf, setExtension, setStatus, submissions, summarize, tokenInfo,
+    type Assignment, type Person, type Summary,
+} from './data.js';
+import { bulkZip, downloadName, sendFile } from './downloads.js';
+import { html, page, SCRIPT, STYLE, type Html } from './html.js';
+import { randomToken, rateLimiter, readCookie, requireSameOrigin } from './security.js';
+import { formatExact, formatTime, isPast, parseLocal, toLocalInput } from './time.js';
+import { acceptUpload, inspect, MAX_BYTES, UploadProblem } from './upload.js';
+
+interface Locals {
+    me: Person;
+}
+type PortalResponse = Response<unknown, Locals & Record<string, unknown>>;
+
+const isStaff = (p: Person): boolean => p.role === 'instructor' || p.role === 'owner';
+const displayName = (p: Person): string => p.name || p.github || 'Unnamed';
+const githubLabel = (p: Person): string => p.github || 'no GitHub username yet';
+const home = (p: Person): string => `/portal/c/${encodeURIComponent(p.course)}`;
+
+export function portalRouter(config: PortalConfig): Router {
+    const router = Router();
+    const { origin, identity, storage, now } = config;
+
+    router.use((_req, res, next) => {
+        res.set({
+            'Cache-Control': 'private, no-store',
+            'Content-Security-Policy':
+                "default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            'X-Content-Type-Options': 'nosniff',
+            // Not no-referrer: that would blank the Origin header our form check needs.
+            'Referrer-Policy': 'same-origin',
+        });
+        next();
+    });
+
+    if (!origin || !identity || !storage) {
+        router.use((_req, res) => {
+            res.status(503).type('text/plain').send(
+                'The course portal is not set up on this server.\n' +
+                'It needs PORTAL_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and UPLOAD_DIR.'
+            );
+        });
+        return router;
+    }
+
+    router.get('/portal.css', (_req, res) => { res.type('css').send(STYLE); });
+    router.get('/portal.js', (_req, res) => { res.type('js').send(SCRIPT); });
+
+    // The server answers on more than one address (Railway's and our own). Cookies and
+    // sign-in belong to one, so pages opened on another move over.
+    router.use((req, res, next) => {
+        if (req.method === 'GET' && req.get('host') !== new URL(origin).host) res.redirect(302, origin + req.originalUrl);
+        else next();
+    });
+    router.use(requireSameOrigin(origin));
+    router.use(express.urlencoded({ extended: false, limit: '20kb' }));
+
+    // --- signing in ------------------------------------------------------------
+
+    const secure = origin.startsWith('https://');
+    // The __Host- prefix makes the browser itself refuse a cookie set by any other host.
+    const SESSION = secure ? '__Host-portal' : 'portal';
+    const OAUTH = secure ? '__Host-portal-oauth' : 'portal-oauth';
+    const cookie = { httpOnly: true, secure, sameSite: 'lax' as const, path: '/' };
+    const redirectUri = `${origin}/portal/callback`;
+
+    // Generous, because a whole classroom can share one campus address.
+    const signIns = rateLimiter(150, 10);
+    const uploads = rateLimiter(20, 10);
+    const tokens = rateLimiter(10, 10);
+
+    const show = (res: Response, title: string, body: Html, status = 200): void => {
+        res.status(status).type('html').send(page({ title, body }));
+    };
+    const account = async (req: Request) => {
+        const id = readCookie(req, SESSION);
+        return id ? sessionAccount(id, now()) : null;
+    };
+
+    router.get('/', async (req, res) => {
+        const who = await account(req);
+        const courses = who ? await peopleForAccount(who.id) : [];
+        if (courses.length === 1) {
+            res.redirect(303, home(courses[0]));
+            return;
+        }
+        if (courses.length > 1) {
+            show(res, 'Your courses', html`<h1>Your courses</h1>
+                ${courses.map((p) => html`<a class="card" href="${home(p)}">${p.course}</a>`)}`);
+            return;
+        }
+        show(res, 'Course portal', html`<h1>Course portal</h1>
+            <p>Hand in your homework and set up the Socratic Tutor.</p>
+            <p><a class="button" href="/portal/login">Sign in with GitHub</a></p>
+            <p class="muted">Use the GitHub account you gave your instructor. The portal sees only your public GitHub profile.</p>`);
+    });
+
+    router.get('/login', (req, res) => {
+        if (!signIns.hit(req.ip ?? '')) {
+            show(res, 'Please wait', html`<h1>Too many sign-ins</h1><p>Please try again in ten minutes.</p>`, 429);
+            return;
+        }
+        const state = randomToken();
+        const verifier = randomToken();
+        const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+        res.cookie(OAUTH, `${state}.${verifier}`, { ...cookie, maxAge: 10 * 60_000 });
+        res.redirect(303, identity.authorizeUrl({ state, challenge, redirectUri }));
+    });
+
+    router.get('/callback', async (req, res) => {
+        const [state, verifier] = (readCookie(req, OAUTH) ?? '').split('.');
+        res.clearCookie(OAUTH, cookie);
+        const { code, state: returned } = req.query;
+
+        const failed = (): void => show(res, 'Sign-in failed', html`<h1>Sign-in did not work</h1>
+            <p>Please <a href="/portal/login">try again</a>. If it keeps failing, tell your instructor.</p>`, 400);
+
+        if (!state || !verifier || returned !== state || typeof code !== 'string') {
+            failed();
+            return;
+        }
+        let who;
+        try {
+            who = await identity.fetchAccount({ code, verifier, redirectUri });
+        } catch (err) {
+            console.error('[portal] sign-in failed', err);
+            failed();
+            return;
+        }
+
+        const login = normalizeStudent(who.login) ?? '';
+        const entries = await claimRosterEntries(login, who.id);
+        if (entries.length === 0) {
+            show(res, 'Not on the course list', html`<h1>You are not on the course list</h1>
+                <p>You signed in to GitHub as <strong>${who.login}</strong>, but no course here lists that username.</p>
+                <p>If you have another GitHub account, sign in to that one on github.com first. Otherwise, email your
+                instructor the username above.</p>
+                <p><a class="button quiet" href="/portal">Back</a></p>`, 403);
+            return;
+        }
+        res.cookie(SESSION, await createSession({ login, id: who.id }, now()), { ...cookie, maxAge: 14 * 24 * 60 * 60_000 });
+        res.redirect(303, '/portal');
+    });
+
+    router.post('/logout', async (req, res) => {
+        const id = readCookie(req, SESSION);
+        if (id) await deleteSession(id);
+        res.clearCookie(SESSION, cookie);
+        res.redirect(303, '/portal');
+    });
+
+    // --- inside a course -----------------------------------------------------------
+
+    const course = Router({ mergeParams: true });
+    router.use('/c/:course', course);
+
+    const notFound = (res: Response): void =>
+        show(res, 'Not found', html`<h1>Page not found</h1><p><a href="/portal">Go to the portal</a></p>`, 404);
+
+    course.use(async (req: Request<{ course: string }>, res: PortalResponse, next: NextFunction) => {
+        const who = await account(req);
+        if (!who) {
+            res.redirect(303, '/portal');
+            return;
+        }
+        // Looked up again on every request, so a changed role or a removed student
+        // takes effect immediately.
+        const me = (await peopleForAccount(who.id)).find((p) => p.course === req.params.course);
+        if (!me) {
+            notFound(res);
+            return;
+        }
+        res.locals.me = me;
+        next();
+    });
+
+    /** 404 rather than 403, so a student learns nothing about what exists. */
+    const only = (...roles: Person['role'][]) => (_req: Request, res: PortalResponse, next: NextFunction): void => {
+        if (roles.includes(res.locals.me.role)) next();
+        else notFound(res);
+    };
+    const staff = only('instructor', 'owner');
+    const owner = only('owner');
+
+    const send = (res: PortalResponse, active: string, title: string, body: Html, opts: { status?: number; wide?: boolean } = {}): void => {
+        const { me } = res.locals;
+        const link = (key: string, path: string, label: string) =>
+            html`<a class="${active === key ? 'on' : ''}" href="${home(me)}${path}">${label}</a>`;
+        const nav = html`<nav>
+            ${isStaff(me) && link('staff', '/staff', 'Submissions')}
+            ${me.role === 'owner' && link('people', '/staff/people', 'People')}
+            ${link('homework', '/homework', 'Homework')}
+            ${link('setup', '/setup', 'Tutor setup')}
+            ${link('feedback', '/feedback', 'Feedback')}
+            <form method="post" action="/portal/logout"><button class="link">Sign out ${me.github}</button></form></nav>`;
+        res.status(opts.status ?? 200).type('html').send(page({ title, nav, body, wide: opts.wide }));
+    };
+
+    course.get('/', (_req, res: PortalResponse) => {
+        res.redirect(303, `${home(res.locals.me)}/${isStaff(res.locals.me) ? 'staff' : 'homework'}`);
+    });
+
+    // --- homework ---
+
+    const progress = (s: Summary): Html => {
+        if (s.excused) return html`<span class="muted">Excused</span>`;
+        const late = s.late && html` <span class="warn tag">late</span>`;
+        if (s.accepted === s.total) return html`<span class="good">Accepted</span>${late}`;
+        return html`<span class="${s.done === s.total ? 'good' : ''}">${s.done} of ${s.total} handed in</span>${late}`;
+    };
+
+    const dates = (a: Assignment, s: Summary): Html => {
+        const t = now();
+        const due = s.extendedTo ?? a.due_at;
+        if (t < a.opens_at) return html`Opens ${formatTime(a.opens_at)}`;
+        if (isPast(t, a.closes_at)) return html`Closed ${formatTime(a.closes_at)}`;
+        if (isPast(t, due)) return html`Was due ${formatTime(due)}. Late work is accepted until ${formatTime(a.closes_at)}`;
+        return html`Due ${formatTime(due)}${s.extendedTo && ' (extended for you)'}`;
+    };
+
+    course.get('/homework', async (_req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const list = await assignments(me.course);
+        const ids = list.map((a) => a.id);
+        const [all, states, exts] = await Promise.all([exercises(ids), exerciseStates(ids, me.id), extensions(ids, me.id)]);
+        send(res, 'homework', 'Homework', html`<h1>Homework</h1>
+            ${list.length === 0 && html`<p class="muted">No homework yet.</p>`}
+            ${list.map((a) => {
+                const s = summarize(a, all.filter((e) => e.assignment_id === a.id),
+                    states.filter((x) => x.assignment_id === a.id), exts.find((x) => x.assignment_id === a.id));
+                return html`<a class="card" href="${home(me)}/homework/${a.slug}">
+                    <div class="top"><strong>${a.title}</strong><span>${progress(s)}</span></div>
+                    <div class="muted">${dates(a, s)}</div></a>`;
+            })}`);
+    });
+
+    const showHomework = async (res: PortalResponse, a: Assignment, problem?: string): Promise<void> => {
+        const { me } = res.locals;
+        const [all, states, [ext], files] = await Promise.all([
+            exercises([a.id]), exerciseStates([a.id], me.id), extensions([a.id], me.id), submissions(a.id, me.id),
+        ]);
+        const s = summarize(a, all, states, ext);
+        const t = now();
+        const open = t >= a.opens_at && !isPast(t, a.closes_at);
+        const label = { open: 'Not handed in', follow_up: 'Question open', submitted: 'Handed in', accepted: 'Accepted' };
+
+        send(res, 'homework', a.title, html`<h1>${a.title}</h1>
+            <p>${progress(s)}<br><span class="muted">${dates(a, s)}</span></p>
+            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
+            ${t >= a.opens_at && html`<div class="scroll"><table>${all.map((e) => {
+                const status = states.find((x) => x.task_id === e.task_id)?.status ?? 'open';
+                return html`<tr><td>${e.title || e.task_id}</td>
+                    <td class="${status === 'accepted' ? 'good' : status === 'open' ? 'muted' : ''}">${label[status]}</td></tr>`;
+            })}</table></div>`}
+            ${open && html`<h2>Upload your homework</h2>
+                <form method="post" enctype="multipart/form-data" action="${home(me)}/homework/${a.slug}/upload">
+                <label for="file">Your homework file (.qmd). Save it in Positron first.</label>
+                <input type="file" id="file" name="file" accept=".qmd" required>
+                <button>Hand in</button></form>
+                <p class="muted">You can upload again until ${formatTime(a.closes_at)}. Answers changed after the deadline are marked late, the others keep their original time.</p>`}
+            ${files.length > 0 && html`<h2>Your uploads</h2>
+                ${files.map((f) => html`<p>${formatTime(f.received_at)}: <a href="${home(me)}/receipt/${f.id}">receipt</a>,
+                    <a href="${home(me)}/file/${f.id}">file</a></p>`)}`}`,
+        { status: problem ? 400 : 200 });
+    };
+
+    course.get('/homework/:slug', async (req, res: PortalResponse) => {
+        const a = await findAssignment(res.locals.me.course, req.params.slug);
+        if (a) await showHomework(res, a);
+        else notFound(res);
+    });
+
+    const receive = multer({ storage: multer.memoryStorage(), defParamCharset: 'utf8', limits: { fileSize: MAX_BYTES, files: 1, fields: 5 } }).single('file');
+
+    course.post('/homework/:slug/upload', async (req: Request<{ slug: string }>, res: PortalResponse) => {
+        // Before the file is read: a slow connection must not make anyone late.
+        const receivedAt = now();
+        const { me } = res.locals;
+        const a = await findAssignment(me.course, req.params.slug);
+        if (!a) {
+            notFound(res);
+            return;
+        }
+        try {
+            if (!uploads.hit(String(me.id))) throw new UploadProblem('Too many uploads in a short time. Please wait ten minutes.');
+            await new Promise<void>((resolve, reject) => {
+                receive(req, res, (err: unknown) => (err ? reject(err) : resolve()));
+            });
+            const id = await acceptUpload({ assignment: a, person: me, file: req.file, receivedAt, storage });
+            res.redirect(303, `${home(me)}/receipt/${id}`);
+        } catch (err) {
+            const problem = err instanceof UploadProblem ? err.message
+                : err instanceof multer.MulterError ? 'This file is too large. A homework file is well under 2 MB.'
+                : null;
+            if (!problem) throw err;
+            await showHomework(res, a, problem);
+        }
+    });
+
+    /** A submission the signed-in person may see: their own, or any for staff. */
+    const visibleSubmission = async (me: Person, id: string) => {
+        const found = /^\d{1,15}$/.test(id) ? await findSubmission(me.course, Number(id)) : null;
+        return found && (found.person.id === me.id || isStaff(me)) ? found : null;
+    };
+
+    course.get('/receipt/:id', async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const found = await visibleSubmission(me, req.params.id);
+        if (!found) {
+            notFound(res);
+            return;
+        }
+        const { submission: s, assignment: a, person } = found;
+        const all = await exercises([a.id]);
+        const report = inspect(await storage.read(s.storage_key), all);
+        const complete = report.answered.length === all.length;
+        const [ext] = await extensions([a.id], person.id);
+        const late = isPast(s.received_at, dueFor(a, ext));
+
+        send(res, 'homework', 'Receipt', html`<h1>Receipt ${s.id}</h1>
+            <div class="message ${complete ? '' : 'problem'}">${complete
+                ? html`We have your homework. All ${all.length} exercises are answered.`
+                : html`We have your file, but only ${report.answered.length} of ${all.length} exercises are answered in it.`}</div>
+            <table>
+                <tr><th>Homework</th><td>${a.title}</td></tr>
+                <tr><th>Student</th><td>${displayName(person)} (${person.github})</td></tr>
+                <tr><th>Received</th><td>${formatExact(s.received_at)}, Abu Dhabi time${late && html` <span class="warn tag">after the deadline</span>`}</td></tr>
+                <tr><th>File</th><td>${s.filename} (${(s.bytes / 1024).toFixed(1)} KB)</td></tr>
+                <tr><th>Checksum</th><td><code>${s.sha256.slice(0, 16)}</code></td></tr>
+            </table>
+            <h2>Exercises in this file</h2>
+            <table>${all.map((e) => html`<tr><td>${e.title || e.task_id}</td><td>${
+                report.answered.some((x) => x.taskId === e.task_id) ? html`<span class="good">Answered</span>`
+                : report.blank.includes(e) ? html`<span class="warn">Not answered yet</span>`
+                : html`<span class="warn">Not in this file</span>`}</td></tr>`)}</table>
+            <p class="row"><a class="button quiet" href="${home(me)}/file/${s.id}">Download the file</a>
+            <a class="button quiet" href="${home(me)}/homework">All homework</a></p>`);
+    });
+
+    course.get('/file/:id', async (req, res: PortalResponse) => {
+        const found = await visibleSubmission(res.locals.me, req.params.id);
+        if (!found) {
+            notFound(res);
+            return;
+        }
+        const { submission: s, assignment: a, person } = found;
+        const [ext] = await extensions([a.id], person.id);
+        sendFile(res, downloadName(a, person, s, isPast(s.received_at, dueFor(a, ext))), await storage.read(s.storage_key));
+    });
+
+    // --- tutor setup ---
+
+    const showSetup = async (res: PortalResponse, token?: string): Promise<void> => {
+        const { me } = res.locals;
+        const existing = await tokenInfo(me.id);
+        const steps = token && html`
+            <div class="message">Copy the command now. It contains your personal token and is shown only once.</div>
+            <h2>1. Run this in the R console in Positron</h2>
+            <pre id="command">source("${config.installer}")
+install_tutor(
+  token   = "${token}",
+  student = "${me.github}",
+  url     = "${origin}"
+)</pre>
+            <button type="button" data-copy="command" hidden>Copy</button>
+            <h2>2. Quit Positron completely and open it again</h2>
+            <p>Close every window. Reloading is not enough.</p>
+            <h2>3. Ask the tutor</h2>
+            <pre>/tutor are you connected?</pre>
+            <p>It should answer with the course <strong>${me.course}</strong> and your username <strong>${me.github}</strong>.</p>`;
+
+        send(res, 'setup', 'Tutor setup', html`<h1>Socratic Tutor setup</h1>
+            ${steps || html`<p>The tutor runs inside Positron. You install it with one command that contains your personal token.
+                Do not share the token: it identifies you.</p>
+                ${existing && html`<p class="muted">You created a token on ${formatTime(existing.created_at)}. ${existing.last_used_at
+                    ? html`The tutor last used it on ${formatTime(existing.last_used_at)}.` : 'The tutor has not used it yet.'}</p>`}
+                <form method="post" action="${home(me)}/setup"><button>${existing ? 'Create a new command' : 'Create my install command'}</button></form>
+                ${existing && html`<p class="muted">A new command replaces the old token. If the tutor already works, you do not need one.
+                    To use it on a second computer, create a new command and run it on both.</p>`}`}`);
+    };
+
+    course.get('/setup', async (_req, res: PortalResponse) => showSetup(res));
+
+    // Answered directly rather than with a redirect: the token must not end up in a
+    // URL or be stored anywhere we could show it from again.
+    course.post('/setup', async (_req, res: PortalResponse) => {
+        const { me } = res.locals;
+        if (!tokens.hit(String(me.id))) {
+            send(res, 'setup', 'Please wait', html`<h1>Too many new tokens</h1><p>Please wait ten minutes.</p>`, { status: 429 });
+            return;
+        }
+        await showSetup(res, await issueToken(me.id));
+    });
+
+    // --- feedback ---
+
+    const field = (req: Request, name: string): string => {
+        const value: unknown = req.body?.[name];
+        return typeof value === 'string' ? value : '';
+    };
+
+    const feedbackLimit = rateLimiter(10, 60);
+
+    const list = (names: string[]): string => names.join(' and ');
+
+    const showFeedback = async (res: PortalResponse, note?: { text: string; problem?: boolean; draft?: string }): Promise<void> => {
+        const { me } = res.locals;
+        const recipients = await staffOf(me.course);
+        const owners = recipients.filter((p) => p.role === 'owner');
+        const readers = (to: Person) => [...new Set([to, ...owners])].map(displayName);
+
+        send(res, 'feedback', 'Feedback', html`<h1>Feedback</h1>
+            ${note && html`<div class="message ${note.problem ? 'problem' : ''}" role="status">${note.text}</div>`}
+            <p>What helps you learn in this course, and what should change?</p>
+            <form method="post" action="${home(me)}/feedback">
+                <fieldset><legend>Who is it for?</legend>
+                ${recipients.map((p) => html`<label class="choice"><input type="radio" name="to" value="${p.id}" required>
+                    <span>${displayName(p)}<br><span class="muted">${readers(p).length === 1 ? 'Only ' : ''}${list(readers(p))} can read it.</span></span></label>`)}</fieldset>
+                <label for="body">Your feedback</label>
+                <textarea id="body" name="body" maxlength="4000" required>${note?.draft}</textarea>
+                <label class="choice"><input type="checkbox" name="named" value="yes"> <span>Include my name, so that I can get an answer</span></label>
+                <button>Send feedback</button></form>
+            <p class="muted">Without your name, the portal stores only your text, the date, and who it is for, not who wrote it. That also means nobody can reply to you.</p>`,
+        { status: note?.problem ? 400 : 200 });
+    };
+
+    course.get('/feedback', async (_req, res: PortalResponse) => {
+        const { me } = res.locals;
+        if (!isStaff(me)) {
+            await showFeedback(res);
+            return;
+        }
+        const entries = await feedback(me.course, me);
+        send(res, 'feedback', 'Feedback', html`<h1>Feedback</h1>
+            <p class="muted">${me.role === 'owner'
+                ? 'You see all feedback. Instructors see only what is addressed to them.'
+                : 'You see the feedback addressed to you. The course owner can read it too.'}
+                Unsigned feedback is anonymous: the portal does not store who wrote it.</p>
+            ${entries.length === 0 && html`<p class="muted">No feedback yet.</p>`}
+            ${entries.map((x) => html`<div class="card"><div class="muted">${x.given_on} · for ${x.recipient} · from ${x.name ?? 'Anonymous'}</div><div class="said">${x.body}</div></div>`)}`);
+    });
+
+    course.post('/feedback', only('student'), async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const body = field(req, 'body').trim();
+        const refuse = (text: string) => showFeedback(res, { text, problem: true, draft: body });
+
+        const recipient = (await staffOf(me.course)).find((p) => String(p.id) === field(req, 'to'));
+        if (!recipient) return refuse('Please choose who the feedback is for.');
+        if (!body || body.length > 4000) return refuse('Please write between 1 and 4000 characters.');
+        // Counted in memory only, so no trace of the author is left.
+        if (!feedbackLimit.hit(String(me.id))) return refuse('That is a lot of feedback at once. Please try again in an hour.');
+
+        await saveFeedback(recipient, field(req, 'named') === 'yes' ? me : null, body, toLocalInput(now()).slice(0, 10));
+        await showFeedback(res, { text: `Thank you. Your feedback for ${displayName(recipient)} was sent.` });
+    });
+
+    // --- staff ---
+
+    course.get('/staff', staff, async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const { homework, rows } = await classTable(me.course);
+        const sections = [...new Set(rows.map((r) => r.person.section))].filter(Boolean);
+        const section = sections.find((s) => s === req.query.section);
+        const query = section ? `?section=${encodeURIComponent(section)}` : '';
+        const t = now();
+
+        const cell = (a: Assignment, s: Summary): Html => {
+            const tags = html`${s.late && html` <span class="warn tag">late</span>`}${s.extendedTo && html` <span class="muted tag">extended</span>`}`;
+            if (s.excused) return html`<span class="muted">excused</span>`;
+            if (s.done > 0) return html`<span class="${s.accepted === s.total ? 'good' : ''}">${s.accepted === s.total ? 'accepted' : `${s.done}/${s.total}`}</span>${tags}`;
+            return html`<span class="${isPast(t, s.extendedTo ?? a.due_at) ? 'warn' : 'muted'}">${isPast(t, s.extendedTo ?? a.due_at) ? 'missing' : 'none yet'}</span>${tags}`;
+        };
+
+        send(res, 'staff', 'Submissions', html`<h1>Submissions</h1>
+            ${sections.length > 1 && html`<p class="row">Section:
+                <a class="button quiet" href="?">All</a>
+                ${sections.map((s) => html`<a class="button quiet" href="?section=${encodeURIComponent(s)}">${s}</a>`)}
+                ${section && html`<span class="muted">showing ${section}</span>`}</p>`}
+            ${homework.length === 0 ? html`<p class="muted">No homework yet.</p>` : html`
+            <div class="scroll"><table class="grid">
+            <tr><th>Student</th>${homework.map((a) => html`<th>${a.title}<br>due ${formatTime(a.due_at)}<br>
+                <a href="${home(me)}/staff/download/${a.slug}${query}">Download all</a></th>`)}</tr>
+            ${rows.filter((r) => !section || r.person.section === section).map(({ person, cells }) => html`<tr>
+                <td>${displayName(person)}<br><span class="muted tag">${githubLabel(person)}${person.section && ` · ${person.section}`}</span></td>
+                ${homework.map((a, i) => html`<td><a href="${home(me)}/staff/${person.id}/${a.slug}">${cell(a, cells[i])}</a></td>`)}</tr>`)}
+            </table></div>
+            <p class="muted">Numbers show exercises handed in. Select one to read the answers, accept or reopen them, give an extension, or excuse the homework.</p>`}`,
+        { wide: true });
+    });
+
+    course.get('/staff/download/:slug', staff, async (req, res: PortalResponse) => {
+        const a = await findAssignment(res.locals.me.course, req.params.slug as string);
+        if (!a) {
+            notFound(res);
+            return;
+        }
+        const section = typeof req.query.section === 'string' ? req.query.section : undefined;
+        sendFile(res, `${a.slug}${section ? `_${section}` : ''}.zip`, await bulkZip(a, storage, section));
+    });
+
+    course.get('/staff/people', owner, async (_req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const list = await roster(me.course);
+        send(res, 'people', 'People', html`<h1>People</h1>
+            <p class="muted">Loaded from your roster file with <code>npm run roster</code>. To change a name, section, or role, edit the file and load it again.</p>
+            <div class="scroll"><table class="grid"><tr><th>Name</th><th>Role</th><th>Section</th><th>Signed in</th><th>Tutor last used</th><th></th></tr>
+            ${list.map((p) => html`<tr><td>${displayName(p)}<br><span class="muted tag">${githubLabel(p)}</span></td>
+                <td>${p.active ? p.role : html`<span class="muted">no access</span>`}</td><td>${p.section}</td>
+                <td>${p.signed_in ? 'yes' : 'not yet'}</td>
+                <td>${p.last_used_at ? formatTime(p.last_used_at) : p.has_token ? 'not yet' : 'no token'}</td>
+                <td>${p.has_token && html`<form method="post" action="${home(me)}/staff/people/${p.id}/revoke"><button class="quiet">Revoke token</button></form>`}</td></tr>`)}
+            </table></div>`, { wide: true });
+    });
+
+    const personParam = async (req: Request, me: Person): Promise<Person | null> =>
+        /^\d{1,15}$/.test(String(req.params.person)) ? findPerson(me.course, Number(req.params.person)) : null;
+
+    course.post('/staff/people/:person/revoke', owner, async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const person = await personParam(req, me);
+        if (!person) {
+            notFound(res);
+            return;
+        }
+        await revokeToken(me, person);
+        res.redirect(303, `${home(me)}/staff/people`);
+    });
+
+    /** Runs a handler for one student and one homework of this course, or answers 404. */
+    const forStudent = (handler: (req: Request, res: PortalResponse, person: Person, a: Assignment) => Promise<void>) =>
+        async (req: Request, res: PortalResponse): Promise<void> => {
+            const { me } = res.locals;
+            const [person, a] = await Promise.all([personParam(req, me), findAssignment(me.course, String(req.params.slug))]);
+            if (person && a) await handler(req, res, person, a);
+            else notFound(res);
+        };
+
+    const showStudent = async (res: PortalResponse, person: Person, a: Assignment, problem?: string): Promise<void> => {
+        const { me } = res.locals;
+        const [all, states, [ext], files] = await Promise.all([
+            exercises([a.id]), exerciseStates([a.id], person.id), extensions([a.id], person.id), submissions(a.id, person.id),
+        ]);
+        const s = summarize(a, all, states, ext);
+        const due = dueFor(a, ext);
+        const here = `${home(me)}/staff/${person.id}/${a.slug}`;
+
+        send(res, 'staff', `${displayName(person)}: ${a.title}`, html`
+            <h1>${displayName(person)}</h1>
+            <p>${a.title}: ${progress(s)}<br>
+            <span class="muted">${githubLabel(person)}${person.section && ` · ${person.section}`} · due ${formatTime(due)}${s.extendedTo && ' (extended)'} · closes ${formatTime(a.closes_at)}</span></p>
+            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
+
+            <h2>Answers</h2>
+            ${all.map((e) => {
+                const x = states.find((st) => st.task_id === e.task_id);
+                const status = x?.status ?? 'open';
+                return html`<div class="card"><div class="top"><strong>${e.title || e.task_id}</strong>
+                    <span>${status === 'accepted' ? html`<span class="good">Accepted${x?.accepted_by && ` by ${x.accepted_by}`}</span>`
+                        : status === 'open' ? html`<span class="muted">${x?.work ? 'Reopened' : 'Not handed in'}</span>` : 'Handed in'}</span></div>
+                    ${x?.answered_at && html`<div class="muted">${formatTime(x.answered_at)}${isPast(x.answered_at, due) && html` <span class="warn tag">late</span>`}</div>`}
+                    ${x?.work && html`<pre>${x.work}</pre>`}
+                    <form method="post" action="${here}/status"><input type="hidden" name="task" value="${e.task_id}">
+                    ${status === 'accepted' ? html`<button class="quiet" name="status" value="open">Reopen</button>`
+                        : html`<div class="row"><button class="quiet" name="status" value="accepted">Accept</button>
+                            ${status !== 'open' && html`<button class="quiet" name="status" value="open">Reopen</button>`}</div>`}</form></div>`;
+            })}
+            ${s.accepted < s.total && html`<form method="post" action="${here}/status"><button name="status" value="accepted">Accept all ${all.length}</button></form>`}
+            <p class="muted">A reopened exercise has to be handed in again before ${formatTime(a.closes_at)}. After the deadline it counts as late unless you give an extension.</p>
+
+            <h2>Extension</h2>
+            <form class="row" method="post" action="${here}/extension">
+                <label for="due">New deadline (Abu Dhabi time)</label>
+                <input type="datetime-local" id="due" name="due" required max="${toLocalInput(a.closes_at)}" value="${toLocalInput(ext?.due_at ?? a.closes_at)}">
+                <button class="quiet">Save extension</button></form>
+            ${ext?.due_at && html`<form method="post" action="${here}/extension"><button class="quiet" name="due" value="">Remove extension</button></form>`}
+            <form class="row" method="post" action="${here}/excuse">
+                <button class="quiet" name="excused" value="${s.excused ? 'no' : 'yes'}">${s.excused ? 'Undo excuse' : 'Excuse this homework'}</button>
+                <span class="muted">Excused homework is left out of the average.</span></form>
+
+            <h2>Files</h2>
+            ${files.length === 0 && html`<p class="muted">Nothing uploaded.</p>`}
+            ${files.map((f) => html`<p>${formatTime(f.received_at)}${isPast(f.received_at, due) && html` <span class="warn tag">late</span>`}:
+                <a href="${home(me)}/file/${f.id}">download</a>, <a href="${home(me)}/receipt/${f.id}">receipt</a></p>`)}`,
+        { status: problem ? 400 : 200 });
+    };
+
+    course.get('/staff/:person/:slug', staff, forStudent((_req, res, person, a) => showStudent(res, person, a)));
+
+    const back = (res: PortalResponse, person: Person, a: Assignment): void =>
+        res.redirect(303, `${home(res.locals.me)}/staff/${person.id}/${a.slug}`);
+
+    course.post('/staff/:person/:slug/status', staff, forStudent(async (req, res, person, a) => {
+        const status = field(req, 'status');
+        const task = field(req, 'task');
+        const ids = (await exercises([a.id])).map((e) => e.task_id).filter((id) => !task || id === task);
+        if (ids.length === 0 || (status !== 'accepted' && status !== 'open')) {
+            await showStudent(res, person, a, 'That change was not understood. Nothing was saved.');
+            return;
+        }
+        await setStatus(res.locals.me, person, a, ids, status);
+        back(res, person, a);
+    }));
+
+    course.post('/staff/:person/:slug/extension', staff, forStudent(async (req, res, person, a) => {
+        const text = field(req, 'due');
+        const dueAt = text ? parseLocal(text) : null;
+        if (text && (!dueAt || dueAt <= a.due_at || dueAt > a.closes_at)) {
+            await showStudent(res, person, a,
+                `An extension must be after ${formatTime(a.due_at)} and no later than ${formatTime(a.closes_at)}, because the solutions come out after that. For a longer absence, excuse the homework.`);
+            return;
+        }
+        await setExtension(res.locals.me, person, a, { dueAt });
+        back(res, person, a);
+    }));
+
+    course.post('/staff/:person/:slug/excuse', staff, forStudent(async (req, res, person, a) => {
+        await setExtension(res.locals.me, person, a, { excused: field(req, 'excused') === 'yes' });
+        back(res, person, a);
+    }));
+
+    router.use((_req, res) => notFound(res));
+    router.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+        if (res.headersSent) {
+            next(err);
+            return;
+        }
+        console.error('[portal] request failed', err);
+        show(res, 'Something went wrong', html`<h1>Something went wrong</h1>
+            <p>This is a problem on our side. If you were handing in homework and did not get a receipt, it was not
+            stored. Please try again, and email your instructors if it keeps happening.</p>`, 500);
+    });
+    return router;
+}
