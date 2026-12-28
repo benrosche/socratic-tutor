@@ -202,6 +202,33 @@ create table if not exists exercise_status (
     primary key (person_id, assignment_id, task_id)
 );
 
+-- The homework check. For an upload, judgment and reply are Claude's verdict and its
+-- hint or question. For source 'tutor', message is the student's reply to the question.
+-- note is for staff only. A turn waits to be checked while check_after is set;
+-- check_delay says why it has to wait longer (claude, limit, solution).
+alter table turns add column if not exists note text;
+alter table turns add column if not exists check_after timestamptz;
+alter table turns add column if not exists check_delay text;
+alter table turns add column if not exists check_tries integer not null default 0;
+create index if not exists turns_check_after_idx on turns (check_after) where check_after is not null;
+
+-- 'hint': open because the last try was wrong. 'staff': submitted, and staff decide.
+alter table exercise_status add column if not exists result text;
+
+-- What was sent to Claude: for the daily limit per student, and to see the cost.
+create table if not exists claude_calls (
+    id            bigserial   primary key,
+    course        text        not null,
+    person_id     bigint      references people (id),
+    turn_id       bigint      references turns (id),
+    model         text        not null,
+    input_tokens  integer     not null,       -- all input, cached or not
+    cached_tokens integer     not null,
+    output_tokens integer     not null,
+    at            timestamptz not null default now()
+);
+create index if not exists claude_calls_person_at_idx on claude_calls (person_id, at);
+
 -- A session belongs to a GitHub account, not to a person row: the roster is
 -- checked again on every request, so removing someone takes effect at once.
 create table if not exists sessions (

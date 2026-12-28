@@ -89,12 +89,15 @@ th { color:var(--muted); font-weight:600; font-size:.82rem; }
 progress { display:block; width:100%; height:.8rem; appearance:none; border:0; border-radius:3px; overflow:hidden; background:var(--card); }
 progress::-webkit-progress-bar { background:var(--card); }
 progress::-webkit-progress-value { background:var(--accent); } progress::-moz-progress-bar { background:var(--accent); }
+.talk { border-left:3px solid var(--line); padding:.1rem 0 .1rem .8rem; margin:.7rem 0; }
+.talk b { display:block; font-size:.82rem; color:var(--muted); } .talk p { margin:0 0 .6rem; }
+.talk.asks { border-color:var(--accent); } .talk + form textarea, form.reply textarea { min-height:5rem; }
 .said { white-space:pre-wrap; overflow-wrap:anywhere; }
 .tag { font-size:.78rem; }
 footer { border-top:1px solid var(--line); margin-top:3rem; padding-top:.8rem; color:var(--muted); font-size:.76rem; line-height:1.45; }
 `;
 
-/** The only script: a Copy button for the install command, and closing the course list by clicking elsewhere. */
+/** The only script: a Copy button, closing the course list by clicking elsewhere, and reloading while answers are checked. */
 export const SCRIPT = `
 document.querySelectorAll('button[data-copy]').forEach(function (button) {
   button.hidden = false;
@@ -109,6 +112,11 @@ document.addEventListener('click', function (event) {
     if (!list.contains(event.target)) list.open = false;
   });
 });
+if (document.querySelector('[data-waiting]')) setInterval(function () {
+  var busy = document.activeElement && /^(TEXTAREA|INPUT)$/.test(document.activeElement.tagName);
+  document.querySelectorAll('textarea, input[type=file]').forEach(function (field) { if (field.value) busy = true; });
+  if (!busy && !document.hidden) location.reload();
+}, 4000);
 `;
 
 export function page(p: { title: string; body: Html; nav?: Html }): string {
@@ -122,6 +130,7 @@ export function page(p: { title: string; body: Html; nav?: Html }): string {
 ${p.nav}
 ${p.body}
 <footer>This portal stores your submissions and the questions you ask the tutor. Your instructors can read both, together with your name.
+Claude, an AI model, reads your homework answers, without being told your name, and asks you about them. This decides whether an exercise is accepted, and your instructors can change the decision.
 Feedback is anonymous unless you add your name, and anonymous comments are summarized by Claude, an AI model, before staff read them. Your questions to the tutor are never used for grading.</footer>
 </div><script src="/portal/portal.js"></script></body></html>`.value;
 }

@@ -56,6 +56,14 @@ export interface ExerciseState {
     answered_at: Date | null;
     accepted_by: string | null;
     work: string | null;
+    /** The upload that counts. */
+    turn_id: number | null;
+    attempts: number;
+    /** Why an exercise is open again, or that staff have to decide. */
+    result: 'hint' | 'staff' | null;
+    /** Waiting for Claude. A reason means that it takes longer than usual. */
+    checking: boolean;
+    delay: 'claude' | 'limit' | 'solution' | null;
 }
 
 export interface Submission {
@@ -78,7 +86,7 @@ async function many<T extends pg.QueryResultRow>(sql: string, params: unknown[] 
     return (await getPool().query<T>(sql, params)).rows;
 }
 
-async function transaction<T>(work: (db: pg.PoolClient) => Promise<T>): Promise<T> {
+export async function transaction<T>(work: (db: pg.PoolClient) => Promise<T>): Promise<T> {
     const db = await getPool().connect();
     try {
         await db.query('begin');
@@ -455,10 +463,15 @@ export async function extensions(assignmentIds: number[], personId?: number): Pr
 export async function exerciseStates(assignmentIds: number[], personId?: number): Promise<ExerciseState[]> {
     return many<ExerciseState>(
         `select e.person_id::int, e.assignment_id::int, e.task_id, e.status, e.answered_at,
-                coalesce(nullif(b.name, ''), b.github) as accepted_by, t.work
+                coalesce(nullif(b.name, ''), b.github) as accepted_by, t.work,
+                e.turn_id::int, e.attempts, e.result, q.id is not null as checking, q.check_delay as delay
          from exercise_status e
          left join people b on b.id = e.accepted_by
          left join turns t on t.id = e.turn_id
+         left join lateral (
+             select id, check_delay from turns w
+             where w.person_id = e.person_id and w.assignment_id = e.assignment_id and w.task_id = e.task_id and w.check_after is not null
+             order by id desc limit 1) q on true
          where e.assignment_id = any($1) and ($2::bigint is null or e.person_id = $2)`,
         [assignmentIds, personId ?? null]
     );
@@ -474,6 +487,12 @@ export interface Summary {
     /** Exercises with an answer or accepted by staff. */
     done: number;
     accepted: number;
+    /** Exercises whose question the student has not answered yet. */
+    questions: number;
+    /** Exercises that did not solve the task yet and can be tried again. */
+    again: number;
+    /** Exercises that staff have to decide on. */
+    forStaff: number;
     late: boolean;
     excused: boolean;
     extendedTo: Date | null;
@@ -490,6 +509,9 @@ export function summarize(a: Assignment, all: Exercise[], states: ExerciseState[
         total: all.length,
         done: relevant.filter((s) => s.status !== 'open').length,
         accepted: relevant.filter((s) => s.status === 'accepted').length,
+        questions: relevant.filter((s) => s.status === 'follow_up' && !s.checking).length,
+        again: relevant.filter((s) => s.status === 'open' && s.result === 'hint').length,
+        forStaff: relevant.filter((s) => s.result === 'staff').length,
         late: relevant.some((s) => s.status !== 'open' && s.answered_at !== null && isPast(s.answered_at, due)),
         excused: ext?.excused ?? false,
         extendedTo: due > a.due_at ? due : null,
@@ -551,7 +573,7 @@ export async function findSubmission(course: string, id: number): Promise<{ subm
  * An answer that did not change keeps its original time, so re-uploading the file
  * on Friday to fix one exercise does not make the other three late. Accepted
  * exercises stay accepted, and an exercise missing from the new file keeps the
- * answer handed in before.
+ * answer handed in before. With `check`, new answers wait for Claude.
  */
 export async function recordUpload(u: {
     assignment: Assignment;
@@ -561,6 +583,7 @@ export async function recordUpload(u: {
     storageKey: string;
     receivedAt: Date;
     answered: ParsedExercise[];
+    check: boolean;
 }): Promise<number> {
     return transaction(async (db) => {
         // One upload per person at a time, so a double click cannot interleave.
@@ -573,8 +596,8 @@ export async function recordUpload(u: {
         );
         const submissionId = rows[0].id;
 
-        const { rows: before } = await db.query<{ task_id: string; status: Status; work: string | null }>(
-            `select e.task_id, e.status, t.work from exercise_status e left join turns t on t.id = e.turn_id
+        const { rows: before } = await db.query<{ task_id: string; status: Status; result: string | null; work: string | null }>(
+            `select e.task_id, e.status, e.result, t.work from exercise_status e left join turns t on t.id = e.turn_id
              where e.person_id = $1 and e.assignment_id = $2`,
             [u.person.id, u.assignment.id]
         );
@@ -582,24 +605,80 @@ export async function recordUpload(u: {
         for (const exercise of u.answered) {
             const old = before.find((b) => b.task_id === exercise.taskId);
             if (old?.status === 'accepted') continue;
-            if (old && old.status !== 'open' && sameWork(old.work ?? '', exercise.text)) continue;
+            // Reopened by staff, the same answer can be handed in again. After a hint it cannot.
+            if (old && (old.status !== 'open' || old.result === 'hint') && sameWork(old.work ?? '', exercise.text)) continue;
 
+            await stopChecks(db, u.person.id, u.assignment.id, [exercise.taskId]);
             const { rows: turn } = await db.query<{ id: string }>(
-                `insert into turns (person_id, assignment_id, task_id, source, work, submission_id, created_at)
-                 values ($1, $2, $3, 'upload', $4, $5, $6) returning id`,
-                [u.person.id, u.assignment.id, exercise.taskId, exercise.text, submissionId, u.receivedAt]
+                `insert into turns (person_id, assignment_id, task_id, source, work, submission_id, created_at, check_after)
+                 values ($1, $2, $3, 'upload', $4, $5, $6, $7) returning id`,
+                [u.person.id, u.assignment.id, exercise.taskId, exercise.text, submissionId, u.receivedAt, u.check ? u.receivedAt : null]
             );
             await db.query(
                 `insert into exercise_status (person_id, assignment_id, task_id, status, turn_id, answered_at, updated_at)
                  values ($1, $2, $3, 'submitted', $4, $5, $5)
                  on conflict (person_id, assignment_id, task_id) do update
-                   set status = 'submitted', turn_id = excluded.turn_id,
+                   set status = 'submitted', result = null, turn_id = excluded.turn_id,
                        answered_at = excluded.answered_at, updated_at = excluded.updated_at`,
                 [u.person.id, u.assignment.id, exercise.taskId, turn[0].id, u.receivedAt]
             );
         }
         return submissionId;
     });
+}
+
+/** Answers that were replaced or decided on by staff need no check any more. */
+async function stopChecks(db: pg.PoolClient, personId: number, assignmentId: number, taskIds: string[]): Promise<void> {
+    await db.query(
+        `update turns set check_after = null, check_delay = null
+         where person_id = $1 and assignment_id = $2 and task_id = any($3) and check_after is not null`,
+        [personId, assignmentId, taskIds]
+    );
+}
+
+/** Stores a reply to the open question, to be checked. False if that question is no longer waiting for one. */
+export async function saveReply(r: { person: Person; assignment: Assignment; taskId: string; turnId: number; text: string; at: Date }): Promise<boolean> {
+    return transaction(async (db) => {
+        await db.query('select 1 from people where id = $1 for update', [r.person.id]);
+        const { rowCount } = await db.query(
+            `insert into turns (person_id, assignment_id, task_id, source, message, created_at, check_after)
+             select s.person_id, s.assignment_id, s.task_id, 'tutor', $5, $6, $6 from exercise_status s
+             where s.person_id = $1 and s.assignment_id = $2 and s.task_id = $3 and s.turn_id = $4 and s.status = 'follow_up'
+               and not exists (select 1 from turns t where t.person_id = $1 and t.assignment_id = $2 and t.task_id = $3 and t.check_after is not null)`,
+            [r.person.id, r.assignment.id, r.taskId, r.turnId, r.text, r.at]
+        );
+        return !!rowCount;
+    });
+}
+
+export interface Turn {
+    id: number;
+    task_id: string;
+    source: 'upload' | 'tutor';
+    work: string;
+    message: string | null;
+    judgment: string | null;
+    reply: string | null;
+    /** For staff only. */
+    note: string | null;
+    created_at: Date;
+}
+
+/** Everything one student handed in and was told for one homework, oldest first. */
+export async function conversation(assignmentId: number, personId: number): Promise<Turn[]> {
+    return many<Turn>(
+        `select id::int, task_id, source, work, message, judgment, reply, note, created_at
+         from turns where assignment_id = $1 and person_id = $2 order by id`,
+        [assignmentId, personId]
+    );
+}
+
+/** Which of a homework's exercises have a reference solution, without which Claude cannot check them. */
+export async function withSolution(a: Assignment): Promise<Set<string>> {
+    const rows = await many<{ task_id: string }>(
+        `select t.task_id from tasks t join assignment_exercises e on e.task_id = t.task_id and e.assignment_id = $1
+         where t.course = $2 and t.solution <> ''`, [a.id, a.course]);
+    return new Set(rows.map((r) => r.task_id));
 }
 
 // --- STAFF ACTIONS -----------------------------------------------------------------
@@ -634,36 +713,41 @@ export async function setExtension(
     });
 }
 
-/** Accepts or reopens exercises. Reopening means the student has to hand in again. */
-/** Staff accept or reopen exercises, also over the tutor's own decision. What it was before goes into the log. */
+/**
+ * Staff accept or reopen exercises, also over Claude's decision. What it was before goes
+ * into the log. Reopening means the student has to hand in again, with all tries back.
+ */
 export async function setStatus(
     actor: Person, person: Person, assignment: Assignment, taskIds: string[], status: 'accepted' | 'open'
 ): Promise<void> {
     const accepted = status === 'accepted';
     await transaction(async (db) => {
         await db.query('select 1 from people where id = $1 for update', [person.id]);
-        const { rows: before } = await db.query<{ task_id: string; status: string; accepted_by: string | null }>(
-            'select task_id, status, accepted_by from exercise_status where person_id = $1 and assignment_id = $2', [person.id, assignment.id]
+        const { rows: before } = await db.query<{ task_id: string; status: string; result: string | null; accepted_by: string | null }>(
+            'select task_id, status, result, accepted_by from exercise_status where person_id = $1 and assignment_id = $2', [person.id, assignment.id]
         );
         const changes = taskIds
             .map((taskId) => {
                 const was = before.find((b) => b.task_id === taskId);
-                return { taskId, from: was?.status ?? 'open', byTutor: was?.status === 'accepted' && was.accepted_by === null };
+                return { taskId, from: was?.status ?? 'open', result: was?.result ?? null, byTutor: was?.status === 'accepted' && was.accepted_by === null };
             })
-            .filter((c) => c.from !== status);
+            // After a hint an exercise is open already, but reopening still gives new tries.
+            .filter((c) => c.from !== status || c.result !== null);
         if (changes.length === 0) return;
+        await stopChecks(db, person.id, assignment.id, changes.map((c) => c.taskId));
         for (const { taskId } of changes) {
             await db.query(
                 `insert into exercise_status (person_id, assignment_id, task_id, status, accepted_by, accepted_at)
                  values ($1, $2, $3, $4, $5, $6)
                  on conflict (person_id, assignment_id, task_id) do update
                    set status = excluded.status, accepted_by = excluded.accepted_by,
-                       accepted_at = excluded.accepted_at, updated_at = now()
-                   where exercise_status.status <> excluded.status`,
+                       accepted_at = excluded.accepted_at, updated_at = now(), result = null,
+                       attempts = case when excluded.status = 'open' then 0 else exercise_status.attempts end`,
                 [person.id, assignment.id, taskId, status, accepted ? actor.id : null, accepted ? new Date() : null]
             );
         }
-        await audit(db, { course: person.course, actor, action: accepted ? 'accept' : 'reopen', person, assignment, detail: { changes } });
+        await audit(db, { course: person.course, actor, action: accepted ? 'accept' : 'reopen', person, assignment,
+            detail: { changes: changes.map(({ result, ...c }) => (result ? { ...c, result } : c)) } });
     });
 }
 

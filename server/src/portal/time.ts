@@ -38,6 +38,13 @@ export function sundayNight(due: Date): Date {
     return new Date(midnight.getTime() + ((7 - weekday) % 7) * DAY + DAY - MINUTE);
 }
 
+/** Midnight in Abu Dhabi at the start of this moment's day. */
+export function startOfDay(moment: Date): Date {
+    return new Date(`${toLocalInput(moment).slice(0, 10)}T00:00:00${UTC_OFFSET}`);
+}
+
+export const nextMidnight = (moment: Date): Date => new Date(startOfDay(moment).getTime() + DAY);
+
 const FORMAT = new Intl.DateTimeFormat('en-US', {
     timeZone: TIME_ZONE,
     weekday: 'short',

@@ -21,9 +21,11 @@
     "roster": "node node_modules/typescript/bin/tsc -p . && node dist/import-roster.js",
     "dev:db": "npm install --prefix dev --no-audit --no-fund && node dev/db.mjs",
     "dev:portal": "tsc -p . && node dev/portal.mjs",
+    "dev:check-claude": "tsc -p . && node dev/check-claude.mjs",
     "dev:selection-test": "tsc -p . && node dev/selection-test.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "@modelcontextprotocol/sdk": "^1.20.0",
     "express": "^5.1.0",
     "multer": "^2.5.0",

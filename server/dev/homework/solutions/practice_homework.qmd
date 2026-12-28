@@ -1,0 +1,38 @@
+---
+title: "Practice homework: solutions"
+---
+
+# 1. Count the cars `{practice_homework-1}`
+
+::: {.callout-tip collapse="true" title="Solution"}
+
+```{r}
+nrow(mtcars)
+```
+
+**Key points:**
+
+- The data has 32 rows, one per car.
+- `dim(mtcars)[1]` or `count(mtcars)` are just as good.
+:::
+
+# 2. Repair the code `{practice_homework-2}`
+
+::: {.callout-tip collapse="true" title="Solution"}
+
+```{r}
+mean(mtcars$mpg)
+```
+
+**Key points:**
+
+- Without quotes, R looks for an object called `mpg`.
+- `mtcars["mpg"]` is still a data frame, so `mean()` does not work on it.
+:::
+
+# 3. Explain the result `{practice_homework-3}`
+
+::: {.callout-tip collapse="true" title="Solution"}
+
+The value 30 is far from the others. It pulls the mean up, while the median only depends on the middle values.
+:::

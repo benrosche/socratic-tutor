@@ -51,6 +51,8 @@ export async function acceptUpload(u: {
     file: { originalname: string; buffer: Buffer } | undefined;
     receivedAt: Date;
     storage: FileStorage;
+    /** Whether Claude checks the answers. */
+    check?: boolean;
 }): Promise<number> {
     checkOpen(u.assignment, u.receivedAt);
     if (!u.file) throw new UploadProblem('Please choose your homework file first.');
@@ -77,5 +79,6 @@ export async function acceptUpload(u: {
         storageKey,
         receivedAt: u.receivedAt,
         answered: report.answered,
+        check: u.check ?? false,
     });
 }

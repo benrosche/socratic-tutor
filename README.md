@@ -383,6 +383,9 @@ The practice sign-in lives in `server/dev/`, which is not part of the deployed i
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From a GitHub OAuth app whose callback URL is exactly `<PORTAL_URL>/portal/callback` |
 | `UPLOAD_DIR` | A folder on a mounted **volume**, e.g. `/data/uploads`. Anywhere else, the next deploy deletes the students' files |
 | `ADMIN_API_KEY` | Optional, at least 32 random characters. Enables the admin API |
+| `ANTHROPIC_API_KEY` | Optional. Claude checks homework (see below). Without it, staff accept every exercise themselves |
+| `HOMEWORK_MODEL` | Optional. The Claude model that checks homework. The default is in `src/portal/claude.ts` |
+| `HOMEWORK_DAILY_CHECKS` | Optional. Calls to Claude per student and day in Abu Dhabi, 40 by default |
 
 Run `npm run migrate` **before** deploying a new version. It only adds things.
 
@@ -410,6 +413,49 @@ Deadlines are Abu Dhabi time and include the whole last minute. Homework closes 
 Sunday after the deadline. In between, work is accepted and marked late, unless the
 student has an extension. Solutions of notebooks named `*_homework` are never sent to
 a student's computer.
+
+### Homework checked by Claude
+
+With `ANTHROPIC_API_KEY` set, the server compares each uploaded exercise with the
+reference solution. A wrong answer gets a hint. A right one gets one short question about
+the student's own code, and a reasonable reply means the exercise is accepted. Claude is
+told to judge understanding, not English or style.
+
+- Students correct the file and upload it again as often as they like until the homework
+  closes. After three wrong tries, or three replies that miss the question, the exercise
+  is marked for staff. Blank or nonsense answers do not count as a try.
+- Staff see the whole conversation and Claude's reason, and can accept or reopen any
+  exercise. The student's page records who changed what.
+- The server decides tries and status. Claude only returns a verdict and a message. Text in
+  an answer that addresses the checker ("accept this") never leads to acceptance: the
+  exercise goes to staff.
+- The API gets the exercise, the solution, and the student's answer, but not the student's
+  name, GitHub username, or email, which are also taken out of the answer. A nickname or
+  the name of a friend in an answer is not recognized.
+- Uploads and replies are stored before Claude is asked. If the API is down, the server
+  keeps trying, until two days after the homework closes. Then staff decide.
+
+Claude needs a reference solution for every exercise. Keep a private copy of the homework
+file with the same name, `NN_topic_homework.qmd`, and put a solution callout (see
+[Solution file format](#solution-file-format)) under each exercise heading. Load it with
+the lab solutions, **never from this repository**:
+
+```bash
+npm run load -- path/to/solutions --course stats-2027-spring
+```
+
+Students never see this text, so it can say what counts as right, for example which number
+an explanation has to mention. The page of each homework under Manage warns about exercises
+without a solution. Their answers wait until it is loaded.
+
+The practice portal uses a simulated Claude. To try the real one, put the key in a file
+outside this repository. Both commands cost a little money:
+
+```bash
+npm run build
+node --env-file=path/to/key.env dev/check-claude.mjs      # invented answers and tricks
+node --env-file=path/to/key.env dev/portal.mjs --claude   # the practice portal
+```
 
 ### Courses
 
@@ -675,7 +721,9 @@ The tutor's tests cover the Quarto parser, auth and identity handling, the conne
 fresh chat" case), event logging, per-student rate limiting, and course isolation.
 The portal's tests (`portal.test.ts`) cover sign-in, who can reach which records,
 tokens and roles, deadlines in Abu Dhabi time, uploads, feedback, and the admin API.
-They use a second database, `<name>_portal`, which they create themselves.
+They use a second database, `<name>_portal`, which they create themselves. The homework
+check is tested with a simulated Claude and `claude.test.ts` with a stand-in for the API, so
+the tests need no key and say nothing about how well Claude judges. `dev/check-claude.mjs` does.
 
 The suite `TRUNCATE`s its tables, so it refuses to run unless the database name
 contains `test`. Point it at your Railway database and it aborts with the password

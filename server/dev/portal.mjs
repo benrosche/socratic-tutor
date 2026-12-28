@@ -8,7 +8,8 @@
  * a way around the sign-in, so it exists only in this folder, which is not part of
  * the deployed image, and it refuses any database that is not on this computer.
  *
- * --reset starts over with fresh dates.
+ * --reset starts over with fresh dates. Homework is checked by a simulated Claude
+ * (simulated-claude.mjs). --claude uses the real one, with the key in ANTHROPIC_API_KEY.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -33,6 +34,10 @@ const { parseRoster } = await import('../dist/portal/roster.js');
 const { folderStorage } = await import('../dist/portal/storage.js');
 const { sundayNight, toLocalInput, parseLocal } = await import('../dist/portal/time.js');
 const { acceptUpload } = await import('../dist/portal/upload.js');
+const { createChecker } = await import('../dist/portal/checks.js');
+const { claudeJudge } = await import('../dist/portal/claude.js');
+const { listTasks } = await import('../dist/solutions.js');
+const { simulatedClaude } = await import('./simulated-claude.mjs');
 const { html, page } = await import('../dist/portal/html.js');
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -41,6 +46,13 @@ const origin = `http://localhost:${PORT}`;
 const COURSE = 'practice-course';
 const ADMIN_KEY = 'practice-admin-key-not-a-secret-0000';
 const storage = folderStorage(path.join(here, '.data', 'uploads'));
+
+const REAL = process.argv.includes('--claude');
+if (REAL && !process.env.ANTHROPIC_API_KEY) {
+    console.error('--claude needs a key in ANTHROPIC_API_KEY.');
+    process.exit(1);
+}
+const checker = createChecker({ judge: REAL ? claudeJudge({ apiKey: process.env.ANTHROPIC_API_KEY, model: process.env.HOMEWORK_MODEL }) : simulatedClaude(1500) });
 
 // --- invented data ------------------------------------------------------------
 
@@ -85,6 +97,18 @@ async function seed() {
             });
         }
     }
+    // Dee is stuck on one exercise of homework 2, so it waits for staff. The simulated Claude answers here.
+    const seeding = createChecker({ judge: simulatedClaude(0) });
+    const second = await data.findAssignment(COURSE, '02_practice_homework');
+    for (const [i, code] of ['ncol(mtcars)', 'length(mtcars)', 'sum(mtcars)'].entries()) {
+        await acceptUpload({
+            assignment: second, storage, receivedAt: new Date(now.getTime() - (4 - i) * 3_600_000), check: true,
+            person: people.find((p) => p.github === 'demo-dee'),
+            file: { originalname: '02_practice_homework.qmd', buffer: Buffer.from(answered.replaceAll('03_practice', '02_practice').replace('nrow(mtcars)', code)) },
+        });
+        seeding.wake();
+        await seeding.idle();
+    }
     const today = toLocalInput(now).slice(0, 10);
     for (const person of await data.staffOf(COURSE)) {
         await data.saveFeedback(person, null, person.role === 'owner'
@@ -110,8 +134,16 @@ for (let tries = 1; ; tries++) {
 
 await getPool().query(SCHEMA_SQL);
 if (process.argv.includes('--reset')) {
-    await getPool().query(`truncate feedback, feedback_summaries, audit_log, exercise_status, turns, submissions, extensions,
+    await getPool().query(`truncate feedback, feedback_summaries, audit_log, exercise_status, claude_calls, turns, submissions, extensions,
         assignment_exercises, assignments, personal_tokens, sessions, people, events, tasks, courses restart identity`);
+}
+// The reference solutions, in the format the real ones have.
+const solutions = await fs.readFile(path.join(here, 'homework', 'solutions', 'practice_homework.qmd'), 'utf8');
+await upsertCourse(COURSE, 'practice-class-token');
+for (const n of [1, 2, 3]) {
+    for (const t of listTasks(solutions.replaceAll('{practice', `{0${n}_practice`))) {
+        await upsertTask({ course: COURSE, taskId: t.taskId, notebook: `0${n}_practice_homework`, title: t.title, solution: t.solution, kind: 'homework' });
+    }
 }
 if ((await data.assignments(COURSE)).length === 0) await seed();
 
@@ -170,6 +202,7 @@ app.use(createApp({
     origin,
     storage,
     adminKey: ADMIN_KEY,
+    checker,
     installer: path.resolve(here, '..', '..', 'install.R').replaceAll('\\', '/'),
     now: () => new Date(),
     identity: {
@@ -181,6 +214,9 @@ app.use(createApp({
 const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(`\nPractice portal:  ${origin}/portal`);
     console.log(`Homework to hand in as Ada:  ${path.join(here, 'homework', 'answered', '03_practice_homework.qmd')}`);
+    console.log(REAL ? 'Homework is checked by the real Claude. This costs money.'
+        : 'Homework is checked by a simulated Claude. It knows only the practice exercises.');
+    checker.start();
     console.log(`Admin API key (practice only):  ${ADMIN_KEY}\nCtrl+C stops it.`);
 });
 server.on('error', (err) => {

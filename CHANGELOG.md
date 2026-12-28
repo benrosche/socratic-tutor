@@ -13,6 +13,11 @@ inspired by [Keep a Changelog](http://keepachangelog.com/).
   own key. Off unless configured. Existing class tokens, tools, and the dashboard are
   unchanged. The schema change only adds tables, a `kind` column on `tasks`, and `title` and `archived_at` on `courses`.
 
+- **Claude checks homework** (`server/src/portal/checks.ts`, `claude.ts`): a hint for a
+  wrong answer, one question about a right one, acceptance after a reasonable reply, and
+  staff decide after three tries. Off without `ANTHROPIC_API_KEY`. The schema change adds
+  columns to `turns` and `exercise_status` and the table `claude_calls`.
+
 - **Homework solutions stay on the server.** `get_task_context` refuses tasks of kind
   `homework`, which the loader sets for notebooks named `*_homework`.
 
