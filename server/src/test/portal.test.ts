@@ -904,6 +904,9 @@ describe('personal tutor tokens', () => {
 });
 
 describe('the Tutor page', () => {
+    it('is announced to students', async () => {
+        assert.match(await (await signIn('ada-demo')).text(`${C}/setup`), /questions you ask the tutor\. Your instructors can read both, together with your name/);
+    });
     const ask = async (course: string, student: string, question: string) =>
         getPool().query(`insert into events (course, student, task_id, level, question, found) values ($1, $2, '01_lab-1', 1, $3, true)`, [course, student, question]);
 

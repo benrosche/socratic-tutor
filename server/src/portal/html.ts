@@ -106,7 +106,7 @@ export function page(p: { title: string; body: Html; nav?: Html }): string {
 </head><body><div class="wrap">
 ${p.nav}
 ${p.body}
-<footer>This portal stores your submissions and your conversations with the tutor, which your instructors can read.
+<footer>This portal stores your submissions and the questions you ask the tutor. Your instructors can read both, together with your name.
 Feedback is anonymous unless you add your name, and anonymous comments are summarized by Claude, an AI model, before staff read them. Your questions to the tutor are never used for grading.</footer>
 </div><script src="/portal/portal.js"></script></body></html>`.value;
 }
