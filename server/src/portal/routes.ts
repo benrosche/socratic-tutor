@@ -193,15 +193,15 @@ export function portalRouter(config: PortalConfig): Router {
 
     const send = (res: PortalResponse, active: string, title: string, body: Html, opts: { status?: number; wide?: boolean } = {}): void => {
         const { me } = res.locals;
+        // For staff, the pages reached through Manage keep Manage highlighted.
+        if (isStaff(me) && ['people', 'homework', 'setup'].includes(active)) active = 'manage';
         const link = (key: string, path: string, label: string) =>
             html`<a class="${active === key ? 'on' : ''}" href="${home(me)}${path}">${label}</a>`;
         const nav = html`<nav>
-            ${isStaff(me) && link('staff', '/staff', 'Submissions')}
-            ${me.role === 'owner' && link('people', '/staff/people', 'People')}
-            ${link('homework', '/homework', 'Homework')}
-            ${link('setup', '/setup', 'Tutor setup')}
-            ${link('feedback', '/feedback', 'Feedback')}
-            <form method="post" action="/portal/logout"><button class="link">Sign out ${me.github}</button></form></nav>`;
+            ${isStaff(me)
+                ? [link('staff', '/staff', 'Home'), link('feedback', '/feedback', 'Feedback'), link('manage', '/staff/manage', 'Manage')]
+                : [link('homework', '/homework', 'Homework'), link('setup', '/setup', 'Tutor setup'), link('feedback', '/feedback', 'Feedback')]}
+            <form method="post" action="/portal/logout"><span class="muted">${me.github}</span><button class="quiet">Sign out</button></form></nav>`;
         res.status(opts.status ?? 200).type('html').send(page({ title, nav, body, wide: opts.wide }));
     };
 
@@ -211,11 +211,14 @@ export function portalRouter(config: PortalConfig): Router {
 
     // --- homework ---
 
+    /** One plain status. Which exercises are missing is shown on the homework's own page. */
     const progress = (s: Summary): Html => {
         if (s.excused) return html`<span class="muted">Excused</span>`;
         const late = s.late && html` <span class="warn tag">late</span>`;
         if (s.accepted === s.total) return html`<span class="good">Accepted</span>${late}`;
-        return html`<span class="${s.done === s.total ? 'good' : ''}">${s.done} of ${s.total} handed in</span>${late}`;
+        if (s.done === 0) return html`<span class="muted">Not handed in</span>`;
+        if (s.done < s.total) return html`<span class="warn">Incomplete</span>${late}`;
+        return html`<span class="good">Handed in</span>${late}`;
     };
 
     const dates = (a: Assignment, s: Summary): Html => {
@@ -233,12 +236,13 @@ export function portalRouter(config: PortalConfig): Router {
         const ids = list.map((a) => a.id);
         const [all, states, exts] = await Promise.all([exercises(ids), exerciseStates(ids, me.id), extensions(ids, me.id)]);
         send(res, 'homework', 'Homework', html`<h1>Homework</h1>
+            ${isStaff(me) && html`<p class="muted">This is what students see. You can upload a file to try it. Your own uploads do not appear on Home.</p>`}
             ${list.length === 0 && html`<p class="muted">No homework yet.</p>`}
             ${list.map((a) => {
                 const s = summarize(a, all.filter((e) => e.assignment_id === a.id),
                     states.filter((x) => x.assignment_id === a.id), exts.find((x) => x.assignment_id === a.id));
                 return html`<a class="card" href="${home(me)}/homework/${a.slug}">
-                    <div class="top"><strong>${a.title}</strong><span>${progress(s)}</span></div>
+                    <div class="top"><strong>${a.title}</strong><span>${now() >= a.opens_at && progress(s)}</span></div>
                     <div class="muted">${dates(a, s)}</div></a>`;
             })}`);
     });
@@ -254,7 +258,7 @@ export function portalRouter(config: PortalConfig): Router {
         const label = { open: 'Not handed in', follow_up: 'Question open', submitted: 'Handed in', accepted: 'Accepted' };
 
         send(res, 'homework', a.title, html`<h1>${a.title}</h1>
-            <p>${progress(s)}<br><span class="muted">${dates(a, s)}</span></p>
+            <p>${t >= a.opens_at && html`${progress(s)}<br>`}<span class="muted">${dates(a, s)}</span></p>
             ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
             ${t >= a.opens_at && html`<div class="scroll"><table>${all.map((e) => {
                 const status = states.find((x) => x.task_id === e.task_id)?.status ?? 'open';
@@ -477,11 +481,13 @@ install_tutor(
         const cell = (a: Assignment, s: Summary): Html => {
             const tags = html`${s.late && html` <span class="warn tag">late</span>`}${s.extendedTo && html` <span class="muted tag">extended</span>`}`;
             if (s.excused) return html`<span class="muted">excused</span>`;
-            if (s.done > 0) return html`<span class="${s.accepted === s.total ? 'good' : ''}">${s.accepted === s.total ? 'accepted' : `${s.done}/${s.total}`}</span>${tags}`;
-            return html`<span class="${isPast(t, s.extendedTo ?? a.due_at) ? 'warn' : 'muted'}">${isPast(t, s.extendedTo ?? a.due_at) ? 'missing' : 'none yet'}</span>${tags}`;
+            if (s.accepted === s.total) return html`<span class="good">accepted</span>${tags}`;
+            if (s.done > 0) return html`<span class="${s.done < s.total ? 'warn' : ''}">${s.done < s.total ? 'incomplete' : 'handed in'}</span>${tags}`;
+            const overdue = isPast(t, s.extendedTo ?? a.due_at);
+            return html`<span class="${overdue ? 'warn' : 'muted'}">${overdue ? 'not handed in' : 'not yet'}</span>${tags}`;
         };
 
-        send(res, 'staff', 'Submissions', html`<h1>Submissions</h1>
+        send(res, 'staff', 'Home', html`<h1>Homework submissions</h1>
             ${sections.length > 1 && html`<p class="row">Section:
                 <a class="button quiet" href="?">All</a>
                 ${sections.map((s) => html`<a class="button quiet" href="?section=${encodeURIComponent(s)}">${s}</a>`)}
@@ -494,7 +500,7 @@ install_tutor(
                 <td>${displayName(person)}<br><span class="muted tag">${githubLabel(person)}${person.section && ` · ${person.section}`}</span></td>
                 ${homework.map((a, i) => html`<td><a href="${home(me)}/staff/${person.id}/${a.slug}">${cell(a, cells[i])}</a></td>`)}</tr>`)}
             </table></div>
-            <p class="muted">Numbers show exercises handed in. Select one to read the answers, accept or reopen them, give an extension, or excuse the homework.</p>`}`,
+            <p class="muted">Incomplete means that some exercises are not answered. Select a status to see which ones, read the answers, accept or reopen them, give an extension, or excuse the homework.</p>`}`,
         { wide: true });
     });
 
@@ -506,6 +512,17 @@ install_tutor(
         }
         const section = typeof req.query.section === 'string' ? req.query.section : undefined;
         sendFile(res, `${a.slug}${section ? `_${section}` : ''}.zip`, await bulkZip(a, storage, section));
+    });
+
+    course.get('/staff/manage', staff, (_req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const card = (path: string, title: string, text: string): Html =>
+            html`<a class="card" href="${home(me)}${path}"><strong>${title}</strong><div class="muted">${text}</div></a>`;
+        send(res, 'manage', 'Manage', html`<h1>Manage</h1>
+            ${me.role === 'owner' && card('/staff/people', 'People',
+                'Who is in the course, their role, and whether they have signed in and set up the tutor.')}
+            ${card('/homework', 'Homework as students see it', 'The dates and exercises of each homework, and the upload form.')}
+            ${card('/setup', 'Tutor setup', 'Optional. An install command for you, to try the tutor the way students use it.')}`);
     });
 
     course.get('/staff/people', owner, async (_req, res: PortalResponse) => {

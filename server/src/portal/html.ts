@@ -47,7 +47,7 @@ a { color:var(--accent); }
 nav { display:flex; flex-wrap:wrap; align-items:center; gap:.3rem 1.1rem; padding-bottom:.8rem; border-bottom:1px solid var(--line); }
 nav a { text-decoration:none; padding:.35rem 0; }
 nav a.on { font-weight:600; color:var(--fg); }
-nav form { margin-left:auto; }
+nav form { display:flex; align-items:center; gap:.7rem; margin-left:auto; }
 .card { display:block; border:1px solid var(--line); border-radius:10px; padding:.85rem 1rem; margin:.7rem 0; }
 a.card { color:inherit; text-decoration:none; }
 a.card:hover { border-color:var(--accent); }
@@ -57,7 +57,6 @@ a.card:hover { border-color:var(--accent); }
 button, .button { display:inline-block; font:inherit; font-size:.95rem; min-height:2.6rem; padding:.45rem 1rem; cursor:pointer;
   border:1px solid var(--accent); border-radius:8px; background:var(--accent); color:var(--on); text-decoration:none; }
 button.quiet, .button.quiet { background:none; color:var(--accent); border-color:var(--line); }
-button.link { border:0; background:none; color:var(--muted); padding:0; min-height:0; }
 input[type=file], input[type=datetime-local] { font:inherit; max-width:100%; min-height:2.6rem; padding:.4rem; border:1px solid var(--line);
   border-radius:8px; background:var(--bg); color:var(--fg); }
 textarea { display:block; width:100%; min-height:9rem; font:inherit; padding:.6rem; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); }
@@ -101,7 +100,7 @@ export function page(p: { title: string; body: Html; nav?: Html; wide?: boolean 
 </head><body class="${p.wide ? 'wide' : ''}"><div class="wrap">
 ${p.nav}
 ${p.body}
-<footer>This portal stores your submissions and your conversations with the tutor, which your instructors can read, and your feedback.
-Your questions to the tutor are never used for grading. The date on which the data are deleted will be announced.</footer>
+<footer>This portal stores your submissions and your conversations with the tutor, which your instructors can read.
+Feedback is anonymous unless you add your name. Your questions to the tutor are never used for grading.</footer>
 </div><script src="/portal/portal.js"></script></body></html>`.value;
 }

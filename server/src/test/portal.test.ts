@@ -457,7 +457,7 @@ describe('students reach only their own records', () => {
         const bo = await personId('bo-demo');
         const me = await personId('ada-demo');
 
-        for (const url of ['/staff', `/staff/download/${SLUG}`, `/staff/${bo}/${SLUG}`, `/staff/${me}/${SLUG}`, '/staff/people']) {
+        for (const url of ['/staff', `/staff/download/${SLUG}`, `/staff/${bo}/${SLUG}`, `/staff/${me}/${SLUG}`, '/staff/manage', '/staff/people']) {
             assert.equal((await ada.get(C + url)).status, 404, url);
             assert.equal((await ina.get(C + url)).status, url === '/staff/people' ? 404 : 200, url);
         }
@@ -510,6 +510,24 @@ describe('handing in', () => {
         const id = await ada.handIn(ONE);
         assert.deepEqual(await statuses('ada-demo'), { [`${SLUG}-1`]: 'submitted' });
         assert.match(await ada.text(`${C}/receipt/${id}`), /only 1 of 2[\s\S]*Not answered yet/);
+    });
+    it('shows one plain status per homework', async () => {
+        const ada = await signIn('ada-demo');
+        assert.match(await ada.text(`${C}/homework`), /Not handed in/);
+        await ada.handIn(ONE);
+        assert.match(await ada.text(`${C}/homework`), /Incomplete/);
+        await ada.handIn(BOTH);
+        const page = await ada.text(`${C}/homework`);
+        assert.match(page, />Handed in</);
+        assert.doesNotMatch(page, /Incomplete|Not handed in|\d of \d/);
+    });
+    it('gives students and staff their own menu, and instructors no way to People', async () => {
+        const menu = async (login: string) => (await (await signIn(login)).text(`${C}/feedback`)).match(/<nav>[\s\S]*<\/nav>/)![0];
+        assert.doesNotMatch(await menu('ada-demo'), /Home<|Manage/);
+        assert.match(await menu('olu-demo'), /Home<[\s\S]*Feedback<[\s\S]*Manage</);
+        assert.doesNotMatch(await menu('olu-demo'), /Tutor setup/);
+        assert.match(await (await signIn('olu-demo')).text(`${C}/staff/manage`), /staff\/people/);
+        assert.doesNotMatch(await (await signIn('ina-demo')).text(`${C}/staff/manage`), /staff\/people/);
     });
     it('refuses blank, wrong, unreadable and oversized files, and stores nothing', async () => {
         const ada = await signIn('ada-demo');
@@ -627,7 +645,7 @@ describe('staff', () => {
         const ina = await signIn('ina-demo');
         const here = `${C}/staff/${await personId('ada-demo')}/${SLUG}`;
         const table = await ina.text(`${C}/staff`);
-        assert.match(table, /Demo, Ada[\s\S]*1\/2[\s\S]*Bo Demo[\s\S]*none yet/);
+        assert.match(table, /Demo, Ada[\s\S]*incomplete[\s\S]*Bo Demo[\s\S]*not yet/);
         assert.doesNotMatch(table, /Ina Structor/);
 
         await ina.post(`${here}/status`, { status: 'accepted' });
