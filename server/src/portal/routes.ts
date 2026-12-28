@@ -93,12 +93,9 @@ export function portalRouter(config: PortalConfig): Router {
     /** The line above every page: which course this is, the way to the others, and signing out. */
     const topLine = (mine: Membership[], me?: Membership): Html => {
         const name = me?.title ?? 'Course portal';
-        const others = mine.filter((m) => !m.archived && m !== me);
-        const canSwitch = me && (mine.length > 1 || mine.some((m) => m.role === 'owner'));
-        return html`<header>${canSwitch
-            ? html`<details class="courses"><summary>${name}</summary><div class="list">
-                ${others.map((m) => html`<a href="${home(m)}">${m.title}</a>`)}<a class="all" href="/portal/courses">Your courses</a></div></details>`
-            : html`<strong>${name}</strong>`}
+        // An owner of one course needs the list too: courses are added and restored there.
+        const hasList = me && (mine.length > 1 || mine.some((m) => m.role === 'owner'));
+        return html`<header><div>${hasList && html`<a class="back" href="/portal/courses">← Back to courses</a>`}<strong>${name}</strong></div>
             <form method="post" action="/portal/logout"><span class="muted">${mine[0].github}</span><button class="quiet">Sign out</button></form></header>`;
     };
     const account = async (req: Request) => {
@@ -185,12 +182,13 @@ export function portalRouter(config: PortalConfig): Router {
 
     const showCourses = (res: Response, mine: Membership[], problem?: { text: string; name: string; id: string }): void => {
         const card = (m: Membership): Html => html`<div class="card">
-            <div class="top"><a href="${home(m)}"><strong>${m.title}</strong></a><span class="muted">${m.role}</span></div>
-            ${m.role === 'owner' && html`<div class="muted">${m.course}</div>
-            <div class="row"><form method="post" action="/portal/courses/${m.course}/${m.archived ? 'restore' : 'archive'}">
-                <button class="quiet">${m.archived ? 'Restore' : 'Archive'}</button></form>
-            <details><summary>Rename</summary><form class="row" method="post" action="/portal/courses/${m.course}/rename">
-                <input type="text" name="name" value="${m.title}" maxlength="80" required aria-label="New name"><button class="quiet">Save</button></form></details></div>`}</div>`;
+            <a href="${home(m)}"><strong>${m.title}</strong></a>
+            <div class="muted"><span>${m.role}</span>${m.role === 'owner' && ` · ${m.course}`}</div>
+            ${m.role === 'owner' && html`<details class="edit"><summary aria-label="Edit ${m.title}">Edit</summary>
+                <form class="row" method="post" action="/portal/courses/${m.course}/rename">
+                    <input type="text" name="name" value="${m.title}" maxlength="80" required aria-label="Name"><button>Save name</button></form>
+                <form method="post" action="/portal/courses/${m.course}/${m.archived ? 'restore' : 'archive'}">
+                    <button class="quiet">${m.archived ? 'Restore' : 'Archive'} course</button></form></details>`}</div>`;
         const archived = mine.filter((m) => m.archived);
         const current = mine.filter((m) => !m.archived);
         const owns = mine.some((m) => m.role === 'owner');
@@ -198,7 +196,7 @@ export function portalRouter(config: PortalConfig): Router {
         res.status(problem ? 400 : 200).type('html').send(page({
             title: 'Your courses',
             nav: topLine(mine),
-            body: html`<h1>Your courses</h1>
+            body: html`<div class="courses"><h1>Your courses</h1>
                 ${problem && html`<div class="message problem" role="alert">${problem.text}</div>`}
                 ${current.length === 0 && html`<p class="muted">No current courses.</p>`}
                 ${current.map(card)}
@@ -210,7 +208,7 @@ export function portalRouter(config: PortalConfig): Router {
                         placeholder="Social Network Analysis, Fall 2027" value="${problem?.name ?? ''}"></p>
                     <p><label for="id">Short name, for addresses. It cannot be changed later.</label><input type="text" id="id" name="id" maxlength="40" required
                         placeholder="sna-2027-fall" value="${problem?.id ?? ''}"></p>
-                    <button>Add course</button></form>`}`,
+                    <button>Add course</button></form>`}</div>`,
         }));
     };
 
@@ -309,6 +307,10 @@ export function portalRouter(config: PortalConfig): Router {
 
     // --- homework ---
 
+    /** Staff can try a homework before it opens. */
+    const hasOpened = (a: Assignment, me: Person): boolean => isStaff(me) || now() >= a.opens_at;
+    const isOpen = (a: Assignment, me: Person): boolean => hasOpened(a, me) && !isPast(now(), a.closes_at);
+
     /** One plain status. Which exercises are missing is shown on the homework's own page. */
     const progress = (s: Summary, forStaff = false): Html => {
         if (s.excused) return html`<span class="muted">Excused</span>`;
@@ -337,29 +339,28 @@ export function portalRouter(config: PortalConfig): Router {
         const ids = list.map((a) => a.id);
         const [all, states, exts] = await Promise.all([exercises(ids), exerciseStates(ids, me.id), extensions(ids, me.id)]);
         send(res, 'homework', 'Homework', html`<h1>Homework</h1>
-            ${isStaff(me) && html`<p class="muted">This is what students see. You can upload a file to try it. Your own uploads do not appear on Home.</p>`}
+            ${isStaff(me) && html`<p class="muted">This is what students see. You can upload a file to try it, also before it opens for them. Your own uploads do not appear on Home.</p>`}
             <p>To hand in, write your answers in the homework file in Positron and save it. Then open the homework below and upload the file.${checker && ' Claude checks each exercise and asks you a short question about your answer.'}</p>
             ${list.length === 0 && html`<p class="muted">No homework yet.</p>`}
             ${list.map((a) => {
                 const s = summarize(a, all.filter((e) => e.assignment_id === a.id),
                     states.filter((x) => x.assignment_id === a.id), exts.find((x) => x.assignment_id === a.id));
                 return html`<a class="card" href="${home(me)}/homework/${a.slug}">
-                    <div class="top"><strong>${a.title}</strong><span>${now() >= a.opens_at && progress(s)}</span></div>
+                    <div class="top"><strong>${a.title}</strong><span>${hasOpened(a, me) && progress(s)}</span></div>
                     <div class="muted">${dates(a, s)}</div></a>`;
             })}`);
     });
 
-    const isOpen = (a: Assignment): boolean => now() >= a.opens_at && !isPast(now(), a.closes_at);
 
     /** Where one exercise stands, in the student's words. */
-    const standing = (a: Assignment, x: ExerciseState | undefined): Html => {
+    const standing = (a: Assignment, x: ExerciseState | undefined, me: Person): Html => {
         const say = (text: string, cls = ''): Html => html`<span class="${cls}">${text}</span>`;
         if (!x) return say('Not handed in', 'muted');
         if (x.status === 'accepted') return say('Accepted', 'good');
         if (x.checking && !x.delay) return say('Being checked');
         if (x.result === 'staff') return say('With your instructors');
-        if (x.status === 'follow_up' && !x.checking) return isOpen(a) ? say('A question for you', 'warn') : say('With your instructors');
-        if (x.status === 'open') return x.result === 'hint' ? say(isOpen(a) ? 'Try again' : 'Not accepted', 'warn') : say('Not handed in', 'muted');
+        if (x.status === 'follow_up' && !x.checking) return isOpen(a, me) ? say('A question for you', 'warn') : say('With your instructors');
+        if (x.status === 'open') return x.result === 'hint' ? say(isOpen(a, me) ? 'Try again' : 'Not accepted', 'warn') : say('Not handed in', 'muted');
         return say('Handed in');
     };
 
@@ -369,7 +370,7 @@ export function portalRouter(config: PortalConfig): Router {
     const dialogue = (a: Assignment, x: ExerciseState | undefined, turns: Turn[], me: Person, limits: Limits): Html | false => {
         if (!x || x.turn_id === null || (x.status === 'open' && x.result !== 'hint')) return false;
         const said = turns.filter((t) => t.task_id === x.task_id && t.id >= x.turn_id! && (t.reply || t.message));
-        const asks = x.status === 'follow_up' && !x.checking && isOpen(a);
+        const asks = x.status === 'follow_up' && !x.checking && isOpen(a, me);
         return html`${said.length > 0 && html`<div class="talk ${asks ? 'asks' : ''}">${said.map((t) => html`${talk('You', t.message)}${talk('Claude', t.reply)}`)}</div>`}
             ${x.checking && !x.delay && html`<p class="muted" data-waiting>Claude is reading your answer. This page updates by itself.</p>`}
             ${x.checking && x.delay && html`<p class="muted">${x.delay === 'limit'
@@ -380,8 +381,8 @@ export function portalRouter(config: PortalConfig): Router {
                 <label for="reply-${x.turn_id}">Your answer, in one or two sentences. Your English does not matter.</label>
                 <textarea id="reply-${x.turn_id}" name="reply" required maxlength="${limits.replyLength}"></textarea>
                 <button>Send</button></form>`}
-            ${x.status === 'open' && isOpen(a) && html`<p class="muted">Correct it in your homework file, save it, and upload the file again.</p>`}
-            ${x.result === 'staff' && isOpen(a) && html`<p class="muted">Your instructors decide on this exercise. You can still upload a better answer.</p>`}`;
+            ${x.status === 'open' && isOpen(a, me) && html`<p class="muted">Correct it in your homework file, save it, and upload the file again.</p>`}
+            ${x.result === 'staff' && isOpen(a, me) && html`<p class="muted">Your instructors decide on this exercise. You can still upload a better answer.</p>`}`;
     };
 
     const showHomework = async (res: PortalResponse, a: Assignment, note?: { problem?: string; receipt?: string }): Promise<void> => {
@@ -390,19 +391,18 @@ export function portalRouter(config: PortalConfig): Router {
             exercises([a.id]), exerciseStates([a.id], me.id), extensions([a.id], me.id), submissions(a.id, me.id), conversation(a.id, me.id), limitsOf(me.course),
         ]);
         const s = summarize(a, all, states, ext);
-        const t = now();
         const receipt = files.find((x) => String(x.id) === note?.receipt);
 
         send(res, 'homework', a.title, html`<h1>${a.title}</h1>
-            <p>${t >= a.opens_at && html`${progress(s)}<br>`}<span class="muted">${dates(a, s)}</span></p>
+            <p>${hasOpened(a, me) && html`${progress(s)}<br>`}<span class="muted">${dates(a, s)}</span></p>
             ${note?.problem && html`<div class="message problem" role="alert">${note.problem}</div>`}
             ${receipt && html`<div class="message">We have your file. <a href="${home(me)}/receipt/${receipt.id}">See the receipt</a></div>`}
-            ${t >= a.opens_at && all.map((e) => {
+            ${hasOpened(a, me) && all.map((e) => {
                 const x = states.find((y) => y.task_id === e.task_id);
                 return html`<div class="card" id="${e.task_id}"><div class="top"><a href="${home(me)}/homework/${a.slug}/${e.task_id}">${e.title || e.task_id}</a>
-                    ${standing(a, x)}</div>${dialogue(a, x, turns, me, limits)}</div>`;
+                    ${standing(a, x, me)}</div>${dialogue(a, x, turns, me, limits)}</div>`;
             })}
-            ${isOpen(a) && html`<h2>Upload your homework</h2>
+            ${isOpen(a, me) && html`<h2>Upload your homework</h2>
                 <form method="post" enctype="multipart/form-data" action="${home(me)}/homework/${a.slug}/upload">
                 <label for="file">Your homework file (.qmd). Save it in Positron first.</label>
                 <input type="file" id="file" name="file" accept=".qmd" required>
@@ -424,7 +424,7 @@ export function portalRouter(config: PortalConfig): Router {
     course.get('/homework/:slug/:task', async (req, res: PortalResponse) => {
         const { me } = res.locals;
         const a = await findAssignment(me.course, req.params.slug);
-        const e = a && now() >= a.opens_at && (await exercises([a.id])).find((x) => x.task_id === req.params.task);
+        const e = a && hasOpened(a, me) && (await exercises([a.id])).find((x) => x.task_id === req.params.task);
         if (!a || !e) {
             notFound(res);
             return;
@@ -434,7 +434,7 @@ export function portalRouter(config: PortalConfig): Router {
         const mine = states.find((x) => x.task_id === e.task_id);
         send(res, 'homework', e.title || e.task_id, html`<p><a href="${home(me)}/homework/${a.slug}">${a.title}</a></p>
             <h1>${e.title || e.task_id}</h1>
-            <p>${standing(a, mine)}${mine?.answered_at && html`<br>
+            <p>${standing(a, mine, me)}${mine?.answered_at && html`<br>
                 <span class="muted">Your answer arrived ${formatTime(mine.answered_at)}${isPast(mine.answered_at, dueFor(a, ext)) && ', after the deadline'}</span>`}</p>
             ${dialogue(a, mine, turns, me, limits)}
             ${mine?.work && html`<h2>Your answer</h2><pre>${mine.work}</pre>`}
@@ -484,7 +484,7 @@ export function portalRouter(config: PortalConfig): Router {
         const text = field(req, 'reply').replace(/\r\n?/g, '\n').trim();
         const turnId = Number(field(req, 'turn'));
         const { replyLength } = await limitsOf(me.course);
-        const problem = !isOpen(a) ? `This homework closed on ${formatTime(a.closes_at)}, so your answer was not stored. Your instructors will look at the exercise.`
+        const problem = !isOpen(a, me) ? `This homework closed on ${formatTime(a.closes_at)}, so your answer was not stored. Your instructors will look at the exercise.`
             : !text ? 'Please write an answer first.'
             : text.length > replyLength ? `Please keep your answer under ${replyLength} characters.`
             : !replies.hit(String(me.id)) ? 'Too many answers in a short time. Please wait ten minutes.'

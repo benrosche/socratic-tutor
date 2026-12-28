@@ -663,6 +663,17 @@ describe('deadlines', () => {
         const res = await ada.upload(BOTH);
         assert.equal(res.status, 400);
         assert.match(await res.text(), /opens on Fri, Jan 22, 8:00 AM/);
+        assert.equal((await ada.get(`${C}/homework/${SLUG}/${SLUG}-1`)).status, 404);
+        assert.doesNotMatch(await ada.text(`${C}/homework/${SLUG}`), new RegExp(`${SLUG}-1|type="file"`));
+    });
+    it('lets staff, but not students, try a homework before it opens', async () => {
+        at('2027-01-10 10:00');
+        const ina = await signIn('ina-demo');
+        assert.match(await ina.text(`${C}/homework/${SLUG}`), /Opens Fri, Jan 22, 8:00 AM[\s\S]*type="file"/);
+        assert.equal((await ina.get(`${C}/homework/${SLUG}/${SLUG}-1`)).status, 200);
+        await ina.handIn(ONE);
+        assert.match(await ina.text(`${C}/homework/${SLUG}`), /Your uploads/);
+        assert.equal((await (await signIn('ada-demo')).upload(ONE)).status, 400);
     });
     it('does not make unchanged answers late when one is fixed on Friday', async () => {
         const ada = await signIn('ada-demo');
@@ -939,13 +950,13 @@ describe('courses', () => {
     const own = async () => saveRoster(SNA, [{ email: null, github: 'olu-demo', name: 'Olu Owner', section: '', role: 'owner' }], false);
     const landing = async (b: Browser) => (await b.get('/portal')).headers.get('location');
 
-    it('show one name to those in one course, and a list to the owner', async () => {
+    it('show only the name to those in one course, and the way back to the list to the owner', async () => {
         await own();
         const top = async (login: string) => (await (await signIn(login)).text(`${C}/feedback`)).match(/<header>[\s\S]*<\/header>/)![0];
-        assert.match(await top('olu-demo'), new RegExp(`<details[\\s\\S]*${SNA}[\\s\\S]*Your courses`));
+        assert.match(await top('olu-demo'), /href="\/portal\/courses">← Back to courses</);
         for (const login of ['ina-demo', 'ada-demo']) {
             assert.match(await top(login), new RegExp(COURSE));
-            assert.doesNotMatch(await top(login), new RegExp(`<details|${SNA}|Your courses`));
+            assert.doesNotMatch(await top(login), /Back to courses/);
         }
     });
 
@@ -974,7 +985,7 @@ describe('courses', () => {
         for (const page of ['/staff', '/staff/tutor', '/staff/manage', '/staff/people']) assert.equal((await ina.get(S + page)).status, 404, page);
         assert.doesNotMatch(await ina.text(`${S}/homework`), /Manage</);
         assert.match(await ina.text('/portal/courses'), new RegExp(`${SNA}<[\\s\\S]*>student<[\\s\\S]*${COURSE}<[\\s\\S]*>instructor<`));
-        assert.doesNotMatch(await ina.text('/portal/courses'), /Archive|Rename|Add a course/);
+        assert.doesNotMatch(await ina.text('/portal/courses'), /Archive|Edit|Add a course/);
         assert.equal((await ina.post(`/portal/courses/${COURSE}/archive`)).status, 404);
         assert.equal((await ina.post('/portal/courses', { name: 'New', id: 'new-course' })).status, 404);
     });
@@ -1009,8 +1020,7 @@ describe('courses', () => {
         assert.equal((await olu.post(`/portal/courses/${SNA}/archive`)).status, 303);
 
         assert.equal(await landing(olu), C);
-        assert.doesNotMatch((await olu.text(`${C}/staff`)).match(/<header>[\s\S]*<\/header>/)![0], new RegExp(SNA));
-        assert.match(await olu.text('/portal/courses'), new RegExp(`Archived[\\s\\S]*${SNA}[\\s\\S]*Restore`));
+        assert.match(await olu.text('/portal/courses'), new RegExp(`Archived[\\s\\S]*${SNA}[\\s\\S]*Edit<[\\s\\S]*Restore`));
         assert.equal((await olu.get(`${S}/staff/tutor`)).status, 200);
 
         const check = await tool(SNA_TOKEN, 'check_connection', {}, 'sna-kid');

@@ -47,12 +47,12 @@ a { color:var(--accent); }
 header { display:flex; align-items:center; justify-content:space-between; gap:.5rem 1rem; margin-bottom:.5rem; }
 header form { display:flex; align-items:center; gap:.7rem; flex:none; }
 summary { cursor:pointer; }
-.courses { position:relative; } .courses summary { font-weight:600; padding:.35rem 0; }
-.courses .list { position:absolute; z-index:2; left:0; top:100%; min-width:16rem; max-width:80vw; padding:.35rem 0; background:var(--bg);
-  border:1px solid var(--line); border-radius:10px; box-shadow:0 6px 20px rgb(0 0 0 / .15); }
-.courses .list a { display:block; padding:.55rem .9rem; text-decoration:none; }
-.courses .list a:hover { background:var(--card); }
-.courses .all:not(:first-child) { border-top:1px solid var(--line); }
+.back { display:block; font-size:.9rem; text-decoration:none; padding:.2rem 0; }
+.courses .card { position:relative; padding-right:6rem; }
+.edit summary { position:absolute; top:.85rem; right:1rem; list-style:none; padding:.3rem .9rem; font-size:.95rem;
+  border:1px solid var(--line); border-radius:8px; color:var(--accent); }
+.edit summary::-webkit-details-marker { display:none; }
+.edit[open] { margin:.8rem -5rem 0 0; padding-top:.3rem; border-top:1px solid var(--line); }
 nav { display:flex; flex-wrap:wrap; align-items:center; gap:.3rem 1.1rem; padding-bottom:.8rem; border-bottom:1px solid var(--line); }
 nav a { text-decoration:none; padding:.35rem 0; }
 nav a.on { font-weight:600; color:var(--fg); }
@@ -97,7 +97,7 @@ progress::-webkit-progress-value { background:var(--accent); } progress::-moz-pr
 footer { border-top:1px solid var(--line); margin-top:3rem; padding-top:.8rem; color:var(--muted); font-size:.76rem; line-height:1.45; }
 `;
 
-/** The only script: a Copy button, closing the course list by clicking elsewhere, and reloading while answers are checked. */
+/** The only script: a Copy button, and reloading while answers are checked. */
 export const SCRIPT = `
 document.querySelectorAll('button[data-copy]').forEach(function (button) {
   button.hidden = false;
@@ -105,11 +105,6 @@ document.querySelectorAll('button[data-copy]').forEach(function (button) {
     navigator.clipboard.writeText(document.getElementById(button.dataset.copy).textContent).then(function () {
       button.textContent = 'Copied';
     });
-  });
-});
-document.addEventListener('click', function (event) {
-  document.querySelectorAll('details.courses[open]').forEach(function (list) {
-    if (!list.contains(event.target)) list.open = false;
   });
 });
 if (document.querySelector('[data-waiting]')) setInterval(function () {

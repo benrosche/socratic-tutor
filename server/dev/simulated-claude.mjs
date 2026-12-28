@@ -1,8 +1,8 @@
 /** Stands in for Claude in the practice portal. Knows only the practice exercises and understands nothing. */
 const RULES = [
-    { id: /homework-1}/, right: /nrow|dim\(|count\(/, hint: 'You need the number of rows. What does your code count?', ask: 'What does one row of `mtcars` stand for?' },
-    { id: /homework-2}/, right: /\$\s*mpg|\[\["mpg"\]\]|pull\(/, hint: 'R looks for an object called `mpg`. How do you tell it that `mpg` is a column?', ask: 'Why did the original code not work, and what did you change?' },
-    { id: /homework-3}/, right: /Your answer:\s*\S+(\s+\S+){4,}/, hint: 'Your explanation is missing. Which value is unusual?', ask: 'What would happen to the mean and the median if 30 were 300?' },
+    { id: /practice_homework-1}/, right: /nrow|dim\(|count\(/, hint: 'You need the number of rows. What does your code count?', ask: 'What does one row of `mtcars` stand for?' },
+    { id: /practice_homework-2}/, right: /\$\s*mpg|\[\["mpg"\]\]|pull\(/, hint: 'R looks for an object called `mpg`. How do you tell it that `mpg` is a column?', ask: 'Why did the original code not work, and what did you change?' },
+    { id: /practice_homework-3}/, right: /Your answer:\s*\S+(\s+\S+){4,}/, hint: 'Your explanation is missing. Which value is unusual?', ask: 'What would happen to the mean and the median if 30 were 300?' },
 ];
 // About what the real one would use.
 const usage = { model: 'simulated', input: 1300, cached: 0, output: 200, dollars: 0.003 };

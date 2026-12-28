@@ -38,8 +38,9 @@ export function inspect(data: Buffer, expected: Exercise[]): FileReport {
     return report;
 }
 
-export function checkOpen(assignment: Assignment, at: Date): void {
-    if (at < assignment.opens_at) throw new UploadProblem(`This homework opens on ${formatTime(assignment.opens_at)}.`);
+/** Only students wait for the opening: staff try a homework first. */
+export function checkOpen(assignment: Assignment, at: Date, person: Person): void {
+    if (person.role === 'student' && at < assignment.opens_at) throw new UploadProblem(`This homework opens on ${formatTime(assignment.opens_at)}.`);
     if (isPast(at, assignment.closes_at)) {
         throw new UploadProblem(`This homework closed on ${formatTime(assignment.closes_at)}. Nothing was stored. If something went wrong, email your instructors.`);
     }
@@ -54,7 +55,7 @@ export async function acceptUpload(u: {
     /** Whether Claude checks the answers. */
     check?: boolean;
 }): Promise<number> {
-    checkOpen(u.assignment, u.receivedAt);
+    checkOpen(u.assignment, u.receivedAt, u.person);
     if (!u.file) throw new UploadProblem('Please choose your homework file first.');
     if (!/\.qmd$/i.test(u.file.originalname)) {
         throw new UploadProblem('Please upload the .qmd file you worked in, not the rendered page or a PDF.');

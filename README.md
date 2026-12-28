@@ -467,9 +467,9 @@ node --env-file=path/to/key.env dev/portal.mjs --claude   # the practice portal
 
 ### Courses
 
-Every page belongs to one course, and a role counts only in the course that gave it. The
-name at the top left leads to a person's other courses. Under "Your courses", an owner can
-add, rename, and archive courses. Archiving only moves a course in the portal's lists: its
+Every page belongs to one course, and a role counts only in the course that gave it. "Back
+to courses" at the top left leads to a person's other courses. There, an owner can add courses,
+and rename, archive, or restore them with "Edit". Archiving only moves a course in the portal's lists: its
 tokens, the tutor, and `/dashboard` keep working, and it can be restored.
 
 A course added there has a class token nobody has seen. Students get personal tokens from
