@@ -369,14 +369,14 @@ describe('feedback', () => {
     });
     it('shows the count at once, even for one comment, and then the summary', async () => {
         await give(await signIn('ada-demo'), 'olu-demo', 'one');
-        assert.match(await page('olu-demo'), /1 anonymous comment so far\. The summary comes on Monday/);
+        assert.match(await page('olu-demo'), /1 anonymous comment since the last summary\./);
         await give(await signIn('bo-demo'), 'olu-demo', 'two');
-        assert.match(await page('olu-demo'), /2 anonymous comments so far/);
+        assert.match(await page('olu-demo'), /2 anonymous comments since/);
 
         await summarizeFor('olu-demo', 'Both want <b>more</b> examples.');
         const after = await page('olu-demo');
         assert.match(after, /Summary of 2027-01-25 · 2 anonymous comments[\s\S]*Both want &lt;b&gt;more/);
-        assert.doesNotMatch(after, /so far/);
+        assert.doesNotMatch(after, /since the last/);
         assert.equal((await getPool().query('select 1 from feedback')).rowCount, 0);
     });
     it('deletes only the comments a summary covers, and never summarizes them twice', async () => {
@@ -409,7 +409,7 @@ describe('feedback', () => {
         for (const url of ['/feedback', `/feedback?to=${await personId('olu-demo')}`, `/feedback?recipient_id=${await personId('olu-demo')}`]) {
             const text = await ina.text(C + url);
             assert.match(text, /INSTRUCTOR-SUMMARY/);
-            assert.doesNotMatch(text, /OWNER|For Olu|so far/);
+            assert.doesNotMatch(text, /OWNER|For Olu|since the last/);
         }
         assert.equal((await ina.get(`/api/admin/courses/${COURSE}/feedback`)).status, 401);
         assert.doesNotMatch(await page('bo-demo'), /SUMMARY|SIGNED/);

@@ -238,6 +238,7 @@ export function portalRouter(config: PortalConfig): Router {
         const [all, states, exts] = await Promise.all([exercises(ids), exerciseStates(ids, me.id), extensions(ids, me.id)]);
         send(res, 'homework', 'Homework', html`<h1>Homework</h1>
             ${isStaff(me) && html`<p class="muted">This is what students see. You can upload a file to try it. Your own uploads do not appear on Home.</p>`}
+            <p>To hand in, write your answers in the homework file in Positron and save it. Then open the homework below and upload the file.</p>
             ${list.length === 0 && html`<p class="muted">No homework yet.</p>`}
             ${list.map((a) => {
                 const s = summarize(a, all.filter((e) => e.assignment_id === a.id),
@@ -480,7 +481,7 @@ install_tutor(
                 ? 'You see the feedback for everyone. Instructors see only their own.'
                 : 'The course owner sees your feedback too.'}</p>
             ${boxes.map((b) => html`<h2>For ${b.recipient.name}</h2>
-                <div class="message">${b.waiting === 0 ? 'No new anonymous comments.' : `${comments(b.waiting)} so far. The summary comes on Monday.`}</div>
+                <div class="message">${b.waiting === 0 ? 'No new anonymous comments.' : `${comments(b.waiting)} since the last summary.`}</div>
                 ${b.summaries.map((s) => html`<div class="card"><div class="muted">Summary of ${s.made_on} · ${comments(s.comments)}</div>
                     <div class="said">${s.body}</div></div>`)}
                 ${b.signed.map((x) => html`<div class="card"><div class="muted">${x.given_on} · from ${x.name}</div>
