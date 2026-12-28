@@ -479,6 +479,14 @@ need a class token anyway, allow it under Manage > Tutor access, then issue one 
 A course made with `npm run add-course` appears in the portal once its roster names you as
 `owner`; sign in again afterwards. Without students or homework it shows only Tutor and Manage.
 
+### People
+
+Under Manage > People, an owner adds people and changes their name, role, email, GitHub
+username, section, and access. A change counts at once, also for someone signed in. Owners
+cannot change their own role, access, or username, so a course always keeps an owner. A
+changed username lets go of the old GitHub account and its tutor token. Loading a roster file
+later replaces what was entered here wherever the file has a value.
+
 ### Tutor access
 
 Under Manage > Tutor access, an owner sets two things for a course:
@@ -530,8 +538,8 @@ Hobby plan. They need `HOSTINGER_MAIL_TOKEN`, a token limited to one mailbox, an
 the address of that mailbox. Without them, everything appears only in the portal. Another
 service needs only another function in `server/src/portal/email.ts`. Hostinger cannot recognize
 a repeated request, so a weekly email is not sent again when it is unclear whether it went out,
-and the Feedback page says so. An urgent one is. Owners set the addresses under Manage,
-Feedback emails.
+and the Feedback page says so. An urgent one is. Emails go to the address
+under Manage > People.
 
 ### Who can see what
 

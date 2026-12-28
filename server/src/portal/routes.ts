@@ -9,9 +9,9 @@ import { TRIES } from './checks.js';
 import type { PortalConfig } from './config.js';
 import {
     addExercise, assignments, checkUsage, claimRosterEntries, classTable, conversation, createCourse, createSession, deleteSession, dueFor, editExercise, ExerciseProblem, exercises, exerciseStates,
-    extensions, feedbackBoxes, feedbackNews, findAssignment, findPerson, findSubmission, hasClass, issueToken, limitHits, saveTutorAccess, landingCourse, limitsOf, markOpened, nextTaskId, openWeeks, peopleForAccount, renameCourse, revokeToken,
-    roster, saveFeedback, saveLimits, saveReply, saveStaffEmail, staffEmails, sessionAccount, setArchived, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo, withSolution,
-    type Assignment, type Exercise, type ExerciseState, type Limits, type Membership, type Person, type Summary, type Turn,
+    extensions, feedbackBoxes, feedbackNews, findAssignment, findPerson, findSubmission, hasClass, issueToken, limitHits, saveTutorAccess, landingCourse, limitsOf, markOpened, nextTaskId, openWeeks, peopleForAccount, personDetails, PersonProblem, renameCourse, revokeToken,
+    roster, saveFeedback, saveLimits, saveReply, savePerson, sessionAccount, setArchived, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo, withSolution,
+    type Assignment, type Exercise, type ExerciseState, type Limits, type Membership, type Person, type PersonDetails, type Role, type Summary, type Turn,
 } from './data.js';
 import { bulkZip, downloadName, sendFile } from './downloads.js';
 import { exerciseTemplate, readExercise } from './homework.js';
@@ -739,13 +739,12 @@ install_tutor(
             html`<a class="card" href="${home(me)}${path}"><strong>${title}</strong><div class="muted">${text}</div></a>`;
         send(res, 'manage', 'Manage', html`<h1>Manage</h1>
             ${me.role === 'owner' && card('/staff/people', 'People',
-                'Who is in the course, their role, and whether they have signed in and set up the tutor.')}
+                'Add people, change roles and email addresses, and see who has signed in and set up the tutor.')}
             ${me.role === 'owner' && card('/staff/access', 'Tutor access',
                 'Whether the shared class token still works, and how many exercises a student can look up in a day.')}
             ${classroom && card('/staff/exercises', 'Exercises', 'Add, edit, or delete the exercises of a homework.')}
             ${classroom && checker && me.role === 'owner' && card('/staff/usage', 'Claude usage',
                 'How many answers Claude checked for each student, what that cost, and the daily limits.')}
-            ${classroom && me.role === 'owner' && card('/staff/emails', 'Feedback emails', 'Where the Monday summary goes for each of you.')}
             ${classroom && card('/homework', 'Homework as students see it', 'The dates and exercises of each homework, and the upload form.')}
             ${card('/setup', 'Tutor setup', 'Optional. An install command for you, to try the tutor the way students use it.')}`);
     });
@@ -796,34 +795,6 @@ install_tutor(
         res.redirect(303, `${home(me)}/staff/usage`);
     });
 
-    const showEmails = async (res: PortalResponse, problem?: string): Promise<void> => {
-        const { me } = res.locals;
-        send(res, 'emails', 'Feedback emails', html`<h1>Feedback emails</h1>
-            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
-            <p>Every Monday at 7:00 AM, after a week with comments. Owners get the summaries for everyone, instructors only their own.
-                If a comment sounds urgent, owners get an email at once.</p>
-            <form method="post" action="${home(me)}/staff/emails">
-                ${(await staffEmails(me.course)).map(({ person, own, listed }) => html`<p><label for="email-${person.id}">${displayName(person)}</label>
-                    <input type="email" autocomplete="off" id="email-${person.id}" name="email-${person.id}" maxlength="200" value="${own ?? ''}"
-                        placeholder="${listed ?? 'no address yet, so no emails'}"></p>`)}
-                <p class="muted">Leave a field empty to use the address from the class list, shown in grey.</p>
-                <button>Save</button></form>`, { status: problem ? 400 : 200 });
-    };
-
-    course.get('/staff/emails', owner, async (_req, res: PortalResponse) => showEmails(res));
-
-    course.post('/staff/emails', owner, async (req, res: PortalResponse) => {
-        const { me } = res.locals;
-        const wanted = (await staffEmails(me.course)).map((s) => ({ ...s, typed: field(req, `email-${s.person.id}`).trim() }));
-        const wrong = wanted.find((w) => w.typed && !/^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(w.typed));
-        if (wrong) {
-            await showEmails(res, `The address for ${displayName(wrong.person)} is not an email address. Nothing was changed.`);
-            return;
-        }
-        for (const w of wanted) if ((w.typed || null) !== w.own) await saveStaffEmail(me, w.person, w.typed || null);
-        res.redirect(303, `${home(me)}/staff/emails`);
-    });
-
     const showAccess = async (res: PortalResponse, problem?: string): Promise<void> => {
         const { me } = res.locals;
         const access = await tutorAccess(me.course);
@@ -854,18 +825,99 @@ install_tutor(
         res.redirect(303, `${home(me)}/staff/access`);
     });
 
+    const ROLES: { role: Role; label: string; can: string }[] = [
+        { role: 'student', label: 'Student', can: 'hands in homework and gives feedback.' },
+        { role: 'instructor', label: 'Instructor', can: 'sees all homework and can change it. Gets feedback and reads only their own.' },
+        { role: 'owner', label: 'Owner', can: 'can also read everyone’s feedback, gets urgent alerts, and manages people and settings.' },
+    ];
+
     course.get('/staff/people', owner, async (_req, res: PortalResponse) => {
         const { me } = res.locals;
         const list = await roster(me.course);
         send(res, 'people', 'People', html`<h1>People</h1>
-            <p class="muted">Loaded from your roster file with <code>npm run roster</code>. To change a name, section, or role, edit the file and load it again.</p>
-            <div class="scroll"><table class="grid"><tr><th>Name</th><th>Role</th><th>Section</th><th>Signed in</th><th>Tutor last used</th><th></th></tr>
-            ${list.map((p) => html`<tr><td>${displayName(p)}<br><span class="muted tag">${githubLabel(p)}</span></td>
-                <td>${p.active ? p.role : html`<span class="muted">no access</span>`}</td><td>${p.section}</td>
+            <p><a class="button" href="${home(me)}/staff/people/new">Add a person</a></p>
+            <p class="muted">Select a name to change the entry. You can also load a roster file with <code>npm run roster</code>.
+                What the file says then replaces what was entered here, so correct the file too.</p>
+            <div class="scroll"><table class="grid"><tr><th>Name</th><th>Role</th><th>Email</th><th>Section</th><th>Signed in</th><th>Tutor last used</th></tr>
+            ${list.map((p) => html`<tr><td><a href="${home(me)}/staff/people/${p.id}">${displayName(p)}</a><br><span class="muted tag">${githubLabel(p)}</span></td>
+                <td>${p.active ? p.role : html`<span class="muted">no access</span>`}</td>
+                <td>${p.email ?? html`<span class="${isStaff(p) && p.active ? 'warn' : 'muted'}">none</span>`}</td><td>${p.section}</td>
                 <td>${p.signed_in ? 'yes' : 'not yet'}</td>
-                <td>${p.last_used_at ? formatTime(p.last_used_at) : p.has_token ? 'not yet' : 'no token'}</td>
-                <td>${p.has_token && html`<form method="post" action="${home(me)}/staff/people/${p.id}/revoke"><button class="quiet">Revoke token</button></form>`}</td></tr>`)}
+                <td>${p.last_used_at ? formatTime(p.last_used_at) : p.has_token ? 'not yet' : 'no token'}</td></tr>`)}
             </table></div>`);
+    });
+
+    /** `id` is null for someone new. */
+    const showPerson = async (res: PortalResponse, id: number | null, p: PersonDetails, problem?: string): Promise<void> => {
+        const { me } = res.locals;
+        const self = id === me.id;
+        const title = id === null ? 'Add a person' : p.name || p.github || 'Unnamed';
+        const text = (key: 'name' | 'github' | 'section', label: string, note?: string): Html => html`<p><label for="${key}">${label}</label>
+            <input type="text" autocomplete="off" id="${key}" name="${key}" maxlength="200" value="${p[key] ?? ''}">
+            ${note && html`<span class="muted">${note}</span>`}</p>`;
+        send(res, 'people', title, html`<p><a href="${home(me)}/staff/people">People</a></p>
+            <h1>${title}</h1>
+            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
+            <form method="post" action="${home(me)}/staff/people/${id ?? 'new'}">
+                ${text('name', 'Name')}
+                <p><label for="email">Email</label>
+                    <input type="email" autocomplete="off" id="email" name="email" maxlength="200" value="${p.email ?? ''}">
+                    <span class="muted">For instructors and owners, feedback emails go here.</span></p>
+                ${self ? html`<p class="muted">You are an owner and sign in as ${me.github}. Only another owner can change that.</p>` : html`
+                ${text('github', 'GitHub username', 'Needed to sign in. It can be added later. Changing it signs out the old account and revokes its tutor token.')}
+                <fieldset><legend>Role</legend>${ROLES.map((r) => html`<label class="choice"><input type="radio" name="role" value="${r.role}" ${p.role === r.role && html`checked`}>
+                    <span><strong>${r.label}</strong> ${r.can}</span></label>`)}</fieldset>`}
+                ${text('section', 'Section')}
+                ${!self && html`<label class="choice"><input type="checkbox" name="active" value="yes" ${p.active && html`checked`}>
+                    <span>Has access to the course. Without access, this person cannot sign in or use a personal tutor token. Their work is kept.</span></label>`}
+                <button>${id === null ? 'Add' : 'Save'}</button></form>
+            ${id !== null && await tokenInfo(id) && html`<h2>Tutor token</h2>
+                <form method="post" action="${home(me)}/staff/people/${id}/revoke"><button class="quiet">Revoke token</button></form>`}`,
+        { status: problem ? 400 : 200 });
+    };
+
+    course.get('/staff/people/:person', owner, async (req, res: PortalResponse) => {
+        if (req.params.person === 'new') {
+            await showPerson(res, null, { name: '', email: null, github: null, role: 'student', section: '', active: true });
+            return;
+        }
+        const person = await personParam(req, res.locals.me);
+        const details = person && await personDetails(person.course, person.id);
+        if (person && details) await showPerson(res, person.id, details);
+        else notFound(res);
+    });
+
+    course.post('/staff/people/:person', owner, async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const person = req.params.person === 'new' ? null : await personParam(req, me);
+        const now = person && await personDetails(me.course, person.id);
+        if (req.params.person !== 'new' && !now) {
+            notFound(res);
+            return;
+        }
+        const [typedGithub, role] = [field(req, 'github').trim(), ROLES.find((r) => r.role === field(req, 'role'))?.role];
+        const self = person?.id === me.id;
+        const to: PersonDetails = {
+            name: field(req, 'name').trim(), email: field(req, 'email').trim().toLowerCase() || null, section: field(req, 'section').trim(),
+            ...(self && now
+                ? { github: now.github, role: now.role, active: now.active }
+                : { github: typedGithub || null, role: role ?? now?.role ?? 'student', active: field(req, 'active') === 'yes' }),
+        };
+        const github = to.github && normalizeStudent(to.github);
+        const problem = !to.name ? 'Enter a name.'
+            : Math.max(to.name.length, to.section.length, to.email?.length ?? 0) > 200 ? 'A field is too long.'
+            : to.email && !/^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(to.email) ? `“${to.email}” is not an email address.`
+            : to.github && !github ? `“${to.github}” is not a GitHub username.`
+            : !self && !role ? 'Choose a role.' : null;
+        try {
+            if (problem) throw new PersonProblem(problem);
+            await savePerson(me, person?.id ?? null, { ...to, github: github || null });
+        } catch (err) {
+            if (!(err instanceof PersonProblem)) throw err;
+            await showPerson(res, person?.id ?? null, to, `${err.message} Nothing was changed.`);
+            return;
+        }
+        res.redirect(303, `${home(me)}/staff/people`);
     });
 
     /** What students ask the tutor: the /dashboard numbers, for this course. */

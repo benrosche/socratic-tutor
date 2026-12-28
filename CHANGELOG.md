@@ -29,6 +29,9 @@ inspired by [Keep a Changelog](http://keepachangelog.com/).
   comments are reported to owners at once. The schema change adds the tables `feedback_weeks`,
   `feedback_alerts`, and `emails`, and the columns `feedback.urgent_checked` and `people.notify_email`.
 
+- **People can be edited in the portal** (Manage > People): add someone, and change name, role,
+  email, GitHub username, section, and access. This replaces the Feedback emails page.
+
 - **Homework solutions stay on the server.** `get_task_context` refuses tasks of kind
   `homework`, which the loader sets for notebooks named `*_homework`.
 

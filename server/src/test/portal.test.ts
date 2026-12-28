@@ -28,7 +28,7 @@ process.env.RATE_LIMIT ??= '1000';
 const { createApp } = await import('../app.js');
 const { closePool, getPool, upsertCourse, upsertTask } = await import('../db.js');
 const { SCHEMA_SQL } = await import('../schema.js');
-const { commentsToSummarize, saveHomework, saveRoster, saveSummary, staffOf, students } = await import('../portal/data.js');
+const { commentsToSummarize, PersonProblem, saveHomework, savePerson, saveRoster, saveSummary, staffOf, students } = await import('../portal/data.js');
 const { parseHomework, readHomeworkFile } = await import('../portal/homework.js');
 const { parseRoster } = await import('../portal/roster.js');
 const { folderStorage } = await import('../portal/storage.js');
@@ -333,6 +333,94 @@ describe('a roster that gets its GitHub usernames later', () => {
         await load('email,github,name\nada@school.test,ada-demo,Ada');
         await assert.rejects(load('email,github,name\nnew@school.test,ada-demo,New'), /already listed/);
         assert.throws(() => parseRoster('email,name\n,Nobody'), /needs an email or a GitHub/);
+    });
+});
+
+describe('people', () => {
+    const P = `${C}/staff/people`;
+    const row = async (id: number) => (await getPool().query(
+        'select name, email, github, github_id::int, role, section, active from people where id = $1', [id])).rows[0];
+    const same = { name: 'Ina Structor', github: 'ina-demo', role: 'instructor', active: 'yes' };
+
+    it('lets an owner add someone, who can then sign in with that role', async () => {
+        const owner = await signIn('olu-demo');
+        assert.equal((await owner.post(`${P}/new`, { name: 'Eve Extra', email: 'Eve@Example.test', github: '@Stranger', role: 'instructor', active: 'yes' })).status, 303);
+        assert.match(await owner.text(P), /Eve Extra[\s\S]*eve@example\.test/);
+        assert.equal((await (await signIn('stranger')).get(`${C}/staff`)).status, 200);
+    });
+    it('changes role and email, at once for someone signed in', async () => {
+        const [owner, ina, id] = [await signIn('olu-demo'), await signIn('ina-demo'), await personId('ina-demo')];
+        const before = await row(id);
+        assert.equal((await owner.post(`${P}/${id}`, { ...same, email: 'new@example.test', role: 'student', section: 'REC5' })).status, 303);
+        assert.deepEqual(await row(id), { ...before, email: 'new@example.test', role: 'student', section: 'REC5' });
+        assert.equal((await ina.get(`${C}/staff`)).status, 404);
+        await owner.post(`${P}/${id}`, { ...same, role: 'owner' });
+        assert.equal((await ina.get(P)).status, 200);
+    });
+    it('is closed to instructors and students', async () => {
+        const id = await personId('ina-demo');
+        for (const login of ['ina-demo', 'ada-demo']) {
+            const b = await signIn(login);
+            for (const url of [P, `${P}/new`, `${P}/${id}`]) assert.equal((await b.get(url)).status, 404, url);
+            assert.equal((await b.post(`${P}/${id}`, { ...same, role: 'owner' })).status, 404);
+            assert.equal((await b.post(`${P}/new`, { name: 'X', email: 'x@example.test', role: 'owner', active: 'yes' })).status, 404);
+        }
+        assert.equal((await row(id)).role, 'instructor');
+    });
+    it('does not let owners lock themselves out', async () => {
+        const [owner, id] = [await signIn('olu-demo'), await personId('olu-demo')];
+        const before = await row(id);
+        await owner.post(`${P}/${id}`, { name: 'Olu O.', github: 'someone-else', role: 'student' });
+        assert.deepEqual(await row(id), { ...before, name: 'Olu O.' });
+        const me = (await staffOf(COURSE)).find((p) => p.id === id)!;
+        await assert.rejects(savePerson(me, id, { ...before, role: 'student' }), PersonProblem);
+    });
+    it('keeps an owner when two remove each other at the same moment', async () => {
+        const id = await personId('ina-demo');
+        await (await signIn('olu-demo')).post(`${P}/${id}`, { ...same, role: 'owner' });
+        const [a, b] = (await staffOf(COURSE)).filter((p) => p.role === 'owner');
+        const demote = async (by: typeof a, who: typeof a) => savePerson(by, who.id, { ...await row(who.id), role: 'student' });
+        const done = await Promise.allSettled([demote(a, b), demote(b, a)]);
+        assert.deepEqual(done.map((d) => d.status).sort(), ['fulfilled', 'rejected']);
+        assert.equal((await staffOf(COURSE)).filter((p) => p.role === 'owner').length, 1);
+    });
+    it('takes access away, and lets go of the old account when the username changes', async () => {
+        const [owner, ada, id] = [await signIn('olu-demo'), await signIn('ada-demo'), await personId('ada-demo')];
+        await newToken(ada);
+        const entry = { name: 'Ada Demo', github: 'ada-demo', role: 'student' };
+        await owner.post(`${P}/${id}`, entry);
+        assert.notEqual((await ada.get(`${C}/homework`)).status, 200);
+        await owner.post(`${P}/${id}`, { ...entry, active: 'yes' });
+        assert.equal((await ada.get(`${C}/homework`)).status, 200);
+        await owner.post(`${P}/${id}`, { ...entry, github: 'ada-new', active: 'yes' });
+        assert.notEqual((await ada.get(`${C}/homework`)).status, 200);
+        assert.equal((await row(id)).github_id, null);
+        assert.equal((await getPool().query('select 1 from personal_tokens where person_id = $1', [id])).rowCount, 0);
+    });
+    it('refuses wrong or taken entries, keeps what was typed, and changes nothing', async () => {
+        const [owner, id] = [await signIn('olu-demo'), await personId('ina-demo')];
+        const before = await row(id);
+        const tries: [object, RegExp][] = [
+            [{ email: 'not an address' }, /is not an email address/], [{ github: 'a b' }, /is not a GitHub username/], [{ github: 'ada-demo' }, /already belongs to/],
+            [{ github: '' }, /Enter an email address or/], [{ name: ' ' }, /Enter a name/], [{ role: 'admin' }, /Choose a role/],
+        ];
+        for (const [change, message] of tries) {
+            const res = await owner.post(`${P}/${id}`, { ...same, section: 'TYPED', ...change });
+            assert.equal(res.status, 400);
+            const text = await res.text();
+            assert.match(text, message);
+            assert.match(text, /TYPED/);
+        }
+        assert.deepEqual(await row(id), before);
+        assert.equal((await owner.get(`${P}/999999`)).status, 404);
+    });
+    it('does not reach another course', async () => {
+        const { rows: [other] } = await getPool().query(
+            `insert into people (course, github, name) values ($1, 'zed-demo', 'Zed') returning id::int`, [SNA]);
+        const owner = await signIn('olu-demo');
+        assert.equal((await owner.get(`${P}/${other.id}`)).status, 404);
+        assert.equal((await owner.post(`${P}/${other.id}`, { ...same, github: 'zed-demo' })).status, 404);
+        assert.equal((await row(other.id)).name, 'Zed');
     });
 });
 
@@ -665,21 +753,31 @@ describe('the feedback job', () => {
         await settle();
         assert.equal(sent.length, 1);
     });
-    it('lets only owners change where emails go', async () => {
-        const [olu, ina] = [await personId('olu-demo'), await personId('ina-demo')];
+    it('sends to the address an owner entered under People', async () => {
         const owner = await signIn('olu-demo');
-        assert.equal((await owner.post(`${C}/staff/emails`, { [`email-${olu}`]: 'not an address', [`email-${ina}`]: '' })).status, 400);
-        assert.equal((await owner.post(`${C}/staff/emails`, { [`email-${olu}`]: 'other@example.test', [`email-${ina}`]: '' })).status, 303);
-        for (const login of ['ina-demo', 'ada-demo']) {
-            const b = await signIn(login);
-            assert.notEqual((await b.get(`${C}/staff/emails`)).status, 200);
-            await b.post(`${C}/staff/emails`, { [`email-${olu}`]: 'thief@example.test' });
-        }
+        const olu = `${C}/staff/people/${await personId('olu-demo')}`;
+        await getPool().query(`update people set notify_email = 'old@example.test' where github = 'olu-demo'`);
+        assert.match(await owner.text(olu), /value="old@example\.test"/);
+        assert.equal((await owner.post(olu, { name: 'Olu Owner', email: 'Other@Example.test' })).status, 303);
         await give('ada-demo', 'olu-demo', 'one');
         await give('ada-demo', 'ina-demo', 'two');
         at('2027-02-01 07:00');
         await settle();
         assert.deepEqual(sent.map((e) => e.to).sort(), ['ina@example.test', 'other@example.test']);
+    });
+    it('still summarizes and deletes comments for someone who is no longer staff', async () => {
+        await give('ada-demo', 'ina-demo', 'one');
+        const owner = await signIn('olu-demo');
+        await owner.post(`${C}/staff/people/${await personId('ina-demo')}`, { name: 'Ina Structor', github: 'ina-demo', role: 'instructor' });
+        at('2027-02-01 07:00');
+        await settle();
+        assert.equal(await left(), 0);
+        assert.deepEqual(sent.map((e) => e.to), ['olu@example.test']);
+        assert.match(sent[0].text, /for Ina\.[\s\S]*SUMMARY of 1/);
+        assert.match(await page('olu-demo'), /SUMMARY of 1/);
+        at('2027-02-08 07:00');
+        await settle();
+        assert.equal(sent.length, 1);
     });
     it('shows everything in the portal when no email service is set up', async () => {
         job = createFeedbackJob({ reader: claude, send: null, origin: null, now: () => clock });

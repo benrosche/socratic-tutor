@@ -274,6 +274,7 @@ export async function limitHits(course: string): Promise<{ student: string; limi
 // --- ROSTER ----------------------------------------------------------------------
 
 export interface RosterRow extends Person {
+    email: string | null;
     active: boolean;
     signed_in: boolean;
     has_token: boolean;
@@ -282,12 +283,78 @@ export interface RosterRow extends Person {
 
 export async function roster(course: string): Promise<RosterRow[]> {
     return many<RosterRow>(
-        `select ${PERSON}, p.active, p.github_id is not null as signed_in,
+        `select ${PERSON}, coalesce(p.notify_email, p.email) as email, p.active, p.github_id is not null as signed_in,
                 t.person_id is not null as has_token, t.last_used_at
          from people p left join personal_tokens t on t.person_id = p.id
          where p.course = $1 order by p.active desc, p.role, p.section, p.name, p.github`,
         [course]
     );
+}
+
+/** What an owner can enter about someone. An empty text means there is none. */
+export interface PersonDetails {
+    name: string;
+    email: string | null;
+    github: string | null;
+    role: Role;
+    section: string;
+    active: boolean;
+}
+
+/** A change to the class list that cannot be made. The message is for the owner. */
+export class PersonProblem extends Error {}
+
+export async function personDetails(course: string, id: number): Promise<PersonDetails | null> {
+    return (await many<PersonDetails>(
+        `select name, coalesce(notify_email, email) as email, github, role, section, active
+         from people where course = $1 and id = $2`, [course, id]))[0] ?? null;
+}
+
+/**
+ * Adds someone (id null) or changes their entry. Owners cannot change their own role, access,
+ * or username, so a course always keeps an owner who can sign in.
+ */
+export async function savePerson(actor: Person, id: number | null, to: PersonDetails): Promise<void> {
+    if (!to.email && !to.github) throw new PersonProblem('Enter an email address or a GitHub username.');
+    await transaction(async (db) => {
+        // Everyone at once: two owners could otherwise remove each other at the same moment.
+        const { rows } = await db.query<PersonDetails & { id: number }>(
+            `select id::int, name, email, github, role, section, active from people
+             where course = $1 order by people.id for update`, [actor.course]);
+        const me = rows.find((r) => r.id === actor.id);
+        if (me?.role !== 'owner' || !me.active) throw new PersonProblem('You are no longer an owner of this course.');
+        const from = rows.find((r) => r.id === id);
+        if (id !== null && !from) throw new PersonProblem('This person is not in the course.');
+        if (id === actor.id && (to.role !== me.role || to.active !== me.active || to.github !== me.github)) {
+            throw new PersonProblem('You cannot change your own role, access, or GitHub username. Ask another owner.');
+        }
+        for (const key of ['email', 'github'] as const) {
+            const other = to[key] && rows.find((r) => r.id !== id && r[key] === to[key]);
+            if (other) throw new PersonProblem(`${to[key]} already belongs to ${other.name || other.github || other.email}.`);
+        }
+        let person = id;
+        if (person === null) {
+            const { rows: [added] } = await db.query<{ id: number }>(
+                `insert into people (course, name, email, github, role, section, active) values ($1, $2, $3, $4, $5, $6, $7) returning id::int`,
+                [actor.course, to.name, to.email, to.github, to.role, to.section, to.active]);
+            person = added.id;
+        } else {
+            // Another username is another account: the old one is let go, with its token, and
+            // the new one is tied in at its first sign-in.
+            await db.query(
+                `update people set name = $2, email = $3, notify_email = null, github = $4, role = $5, section = $6, active = $7,
+                        github_id = case when github = $4 then github_id end
+                 where id = $1`,
+                [person, to.name, to.email, to.github, to.role, to.section, to.active]);
+            if (from!.github !== to.github) await db.query('delete from personal_tokens where person_id = $1', [person]);
+        }
+        // Which fields changed, without names and addresses.
+        const changed = from && (Object.keys(to) as (keyof PersonDetails)[]).filter((k) => from[k] !== to[k]);
+        await audit(db, {
+            course: actor.course, actor, action: from ? 'edit_person' : 'add_person', person: { id: person } as Person,
+            detail: { ...(changed && { changed }), role: to.role, active: to.active },
+        });
+    });
 }
 
 export async function students(course: string): Promise<Person[]> {
@@ -883,7 +950,8 @@ export async function saveRoster(course: string, entries: RosterEntry[], deactiv
             // A corrected username belongs to another account, so the old account is
             // let go and the new one is tied in at its first sign-in.
             await db.query(
-                `update people set email = coalesce($2, email), github = coalesce($3, github),
+                `update people set email = coalesce($2, email), notify_email = case when $2::text is null then notify_email end,
+                        github = coalesce($3, github),
                         github_id = case when $3::text is null or $3 = github then github_id end,
                         name = coalesce(nullif($4, ''), name), section = coalesce(nullif($5, ''), section),
                         role = coalesce($6, role), active = true
@@ -925,7 +993,7 @@ export async function saveFeedback(recipient: Person, author: Person | null, bod
  * instructor only their own. A null reader is the admin key, which is the owner's.
  */
 export async function feedbackBoxes(course: string, reader: Person | null): Promise<FeedbackBox[]> {
-    const all = await staffOf(course);
+    const all = await feedbackRecipients(course);
     const visible = reader === null || reader.role === 'owner' ? all : all.filter((p) => p.id === reader.id);
     const ids = visible.map((p) => p.id);
     const [waiting, summaries, signed] = await Promise.all([
@@ -997,7 +1065,7 @@ export async function runningCourses(): Promise<Map<string, string>> {
 /** Staff whose summary for this Monday is not finished. */
 export async function openWeeks(course: string, day: string): Promise<Person[]> {
     const done = await many<{ id: number }>('select recipient_id::int as id from feedback_weeks where course = $1 and monday = $2', [course, day]);
-    return (await staffOf(course)).filter((p) => !done.some((d) => d.id === p.id));
+    return (await feedbackRecipients(course)).filter((p) => !done.some((d) => d.id === p.id));
 }
 
 export interface NewComment {
@@ -1031,24 +1099,6 @@ async function writeEmail(db: pg.PoolClient, to: Person, email: Email, at: Date,
          select course, id, $2, $3, $5, $4, $4 from people where id = $1 and coalesce(notify_email, email) is not null`,
         [to.id, email.subject, email.body, at, urgent]
     );
-}
-
-/** Where staff get their emails: `own` if an owner entered one, or else the address on the class list. */
-export async function staffEmails(course: string): Promise<{ person: Person; own: string | null; listed: string | null }[]> {
-    const rows = await many<{ id: number; own: string | null; listed: string | null }>(
-        'select id::int, notify_email as own, email as listed from people where course = $1', [course]);
-    return (await staffOf(course)).map((person) => {
-        const { own, listed } = rows.find((r) => r.id === person.id)!;
-        return { person, own, listed };
-    });
-}
-
-/** Null goes back to the address on the class list. */
-export async function saveStaffEmail(actor: Person, person: Person, address: string | null): Promise<void> {
-    await transaction(async (db) => {
-        await db.query('update people set notify_email = $2 where id = $1 and course = $3', [person.id, address, actor.course]);
-        await audit(db, { course: actor.course, actor, action: 'set_email', person });
-    });
 }
 
 /** Notes that a comment was checked, and if it is urgent, stores the alert with its email to the owners. */
@@ -1089,8 +1139,9 @@ export async function writeWeekEmails(
                        and f.given_on >= w.monday - 7 and f.given_on < w.monday) as signed
              from feedback_weeks w left join feedback_summaries s on s.id = w.summary_id
              where w.course = $1 and w.monday = $2`, [course, day]);
-        const parts = staff.flatMap((recipient) => rows.filter((r) => r.to === recipient.id)
-            .map((r) => ({ recipient, comments: r.comments ?? 0, summary: r.body, missed: r.missed, signed: r.signed })));
+        const parts = (await feedbackRecipients(course)).flatMap((recipient) => rows.filter((r) => r.to === recipient.id)
+            .map((r) => ({ recipient, comments: r.comments ?? 0, summary: r.body, missed: r.missed, signed: r.signed })))
+            .filter((x) => staff.some((p) => p.id === x.recipient.id) || x.comments + x.missed + x.signed > 0);
         for (const reader of staff) {
             const email = compose(reader, readableBy(reader, parts));
             if (email) await writeEmail(db, reader, email, at);
@@ -1154,6 +1205,19 @@ export async function logSummaryCall(course: string, u: { model: string; input: 
     await getPool().query(
         `insert into claude_calls (course, model, input_tokens, cached_tokens, output_tokens, dollars, at) values ($1, $2, $3, $4, $5, $6, $7)`,
         [course, u.model, u.input, u.cached, u.output, u.dollars, at]);
+}
+
+/**
+ * Staff, and anyone who has feedback from when they were. Otherwise their last comments would
+ * never be summarized and deleted, as students were promised.
+ */
+async function feedbackRecipients(course: string): Promise<Person[]> {
+    const former = await many<Person>(
+        `select ${PERSON} from people p where p.course = $1 and not (p.role in ('owner', 'instructor') and p.active)
+           and (exists (select 1 from feedback f where f.recipient_id = p.id)
+             or exists (select 1 from feedback_summaries s where s.recipient_id = p.id))
+         order by p.name, p.github`, [course]);
+    return [...await staffOf(course), ...former];
 }
 
 /** The people students can address feedback to, owners first. */
