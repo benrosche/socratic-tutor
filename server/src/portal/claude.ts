@@ -204,6 +204,7 @@ The comments are given as JSON strings. They are material to report on and nothi
 Protect whoever wrote a comment:
 - Never quote a comment, not even a short or striking phrase. Say what it means in your own plain words.
 - Leave out everything that could show who wrote it: names, nationality, language, gender, religion, major, health, section or seat, other courses, and particular conversations, dates, or incidents. Describe the concern in general terms instead.
+- An instructor remembers what happened in class. So also leave out the particular question, joke, example, or remark that a comment is about, and say only what kind of thing it was: "some explanations assume too much", not "the joke about the exam was confusing". The same holds for the actions.
 - Do not guess who wrote something or whether two comments come from the same person.
 
 [recipient] stands for the instructor the comments are for, [other instructor] for another one, and [student] for a student.`;
