@@ -383,7 +383,8 @@ The practice sign-in lives in `server/dev/`, which is not part of the deployed i
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From a GitHub OAuth app whose callback URL is exactly `<PORTAL_URL>/portal/callback` |
 | `UPLOAD_DIR` | A folder on a mounted **volume**, e.g. `/data/uploads`. Anywhere else, the next deploy deletes the students' files |
 | `ADMIN_API_KEY` | Optional, at least 32 random characters. Enables the admin API |
-| `ANTHROPIC_API_KEY` | Optional. Claude checks homework (see below). Without it, staff accept every exercise themselves |
+| `ANTHROPIC_API_KEY` | Optional. Claude checks homework and summarizes feedback (see below). Without it, staff accept every exercise themselves and feedback waits |
+| `HOSTINGER_MAIL_TOKEN`, `EMAIL_FROM` | Optional. Emails to staff about feedback (see below) |
 | `HOMEWORK_MODEL` | Optional. The Claude model that checks homework. The default is in `src/portal/claude.ts` |
 
 Run `npm run migrate` **before** deploying a new version. It only adds things.
@@ -503,6 +504,35 @@ Under `/api/admin/courses/<course>/`, with `Authorization: Bearer <ADMIN_API_KEY
 | `GET feedback` | Per recipient: weekly summaries, signed comments, and the number of anonymous comments waiting |
 | `GET roster`, `POST roster` (`text/csv`) | The class list |
 
+### Weekly feedback summary
+
+With `ANTHROPIC_API_KEY` set, the server works on feedback in the background
+(`server/src/portal/feedback.ts`):
+
+- **Every Monday at 7:00 AM** (Abu Dhabi) Claude summarizes the anonymous comments for each
+  staff member and suggests what to do. One comment is enough. The summary is saved and the
+  originals are deleted in one step, so a failure loses nothing and is tried again. If Claude
+  still cannot do it after a day, the comments stay for the next Monday.
+- Owners then get an email with everyone's summaries, instructors one with only their own,
+  with the number of comments. After a week without comments there is no email. Signed
+  comments are counted in the email and shown as written in the portal.
+- **Right after a comment is sent**, Claude checks whether someone may be in danger or is being
+  harmed. If so, owners get an email at once and see a notice in the portal, in Claude's words.
+  Nobody else sees it.
+- A summary that repeats six words in a row from a comment, or contains a link, is rejected.
+  Names on the class list are taken out before a comment goes to Claude. Other names and
+  nicknames are not recognized.
+- The time of an anonymous comment is not stored anywhere, because it could be matched with
+  sign-ins. For the same reason the cost overview leaves out the check for urgent comments.
+
+Emails go through Hostinger's Mail API over HTTPS, because Railway blocks mail ports on its
+Hobby plan. They need `HOSTINGER_MAIL_TOKEN`, a token limited to one mailbox, and `EMAIL_FROM`,
+the address of that mailbox. Without them, everything appears only in the portal. Another
+service needs only another function in `server/src/portal/email.ts`. Hostinger cannot recognize
+a repeated request, so a weekly email is not sent again when it is unclear whether it went out,
+and the Feedback page says so. An urgent one is. Owners set the addresses under Manage,
+Feedback emails.
+
 ### Who can see what
 
 Students reach only their own records. Instructors see all submissions of their
@@ -511,7 +541,7 @@ feedback for each staff member. It is anonymous unless the student adds their na
 only the text, the date, and the recipient are stored. No page or API returns an
 anonymous comment. Staff see how many there are and a weekly summary, and saving a
 summary deletes the comments it covers. Owners see everyone's summaries, instructors
-only their own. The Tutor page shows what `/dashboard` shows, for the staff of that course. The weekly job that writes the summaries is not part of the server yet.
+only their own. The Tutor page shows what `/dashboard` shows, for the staff of that course.
 A personal token proves who is asking, a class token does not, so a class token can
 never hand in homework.
 

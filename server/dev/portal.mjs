@@ -35,9 +35,10 @@ const { folderStorage } = await import('../dist/portal/storage.js');
 const { sundayNight, toLocalInput, parseLocal } = await import('../dist/portal/time.js');
 const { acceptUpload } = await import('../dist/portal/upload.js');
 const { createChecker } = await import('../dist/portal/checks.js');
-const { claudeJudge } = await import('../dist/portal/claude.js');
+const { claudeJudge, claudeReader } = await import('../dist/portal/claude.js');
+const { createFeedbackJob } = await import('../dist/portal/feedback.js');
 const { listTasks } = await import('../dist/solutions.js');
-const { simulatedClaude } = await import('./simulated-claude.mjs');
+const { simulatedClaude, simulatedReader } = await import('./simulated-claude.mjs');
 const { html, page } = await import('../dist/portal/html.js');
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -53,6 +54,13 @@ if (REAL && !process.env.ANTHROPIC_API_KEY) {
     process.exit(1);
 }
 const checker = createChecker({ judge: REAL ? claudeJudge({ apiKey: process.env.ANTHROPIC_API_KEY, model: process.env.HOMEWORK_MODEL }) : simulatedClaude(1500) });
+
+// Emails are only printed here, never sent.
+const feedback = createFeedbackJob({
+    origin,
+    reader: REAL ? claudeReader({ apiKey: process.env.ANTHROPIC_API_KEY, model: process.env.HOMEWORK_MODEL }) : simulatedReader,
+    send: async ({ to, subject, text }) => console.log(`\n--- email to ${to} ---\nSubject: ${subject}\n\n${text}--- end ---\n`),
+});
 
 // --- invented data ------------------------------------------------------------
 
@@ -134,7 +142,7 @@ for (let tries = 1; ; tries++) {
 
 await getPool().query(SCHEMA_SQL);
 if (process.argv.includes('--reset')) {
-    await getPool().query(`truncate feedback, feedback_summaries, audit_log, exercise_status, claude_calls, turns, submissions, extensions,
+    await getPool().query(`truncate emails, feedback_alerts, feedback_weeks, feedback, feedback_summaries, audit_log, exercise_status, claude_calls, turns, submissions, extensions,
         assignment_exercises, assignments, personal_tokens, sessions, people, events, tasks, courses restart identity`);
 }
 // The reference solutions, in the format the real ones have.
@@ -147,12 +155,13 @@ for (const n of [1, 2, 3]) {
 }
 if ((await data.assignments(COURSE)).length === 0) await seed();
 
-// An example of a weekly summary, written by hand. The real ones are made after deployment.
+// An example of a weekly summary, written by hand. The server makes the real ones on Mondays.
 if ((await getPool().query('select 1 from feedback_summaries')).rowCount === 0) {
     const lastMonday = toLocalInput(new Date(sundayNight(now).getTime() - 6 * DAY)).slice(0, 10);
     for (const person of await data.staffOf(COURSE)) {
         const texts = ['The pace is fast.', 'Please pause after each step.', 'The examples help.'];
         for (const text of texts) await data.saveFeedback(person, null, text, lastMonday);
+        if ((await data.openWeeks(COURSE, lastMonday)).every((p) => p.id !== person.id)) continue;
         const added = (await data.commentsToSummarize(person.id)).filter((c) => texts.includes(c.body)).map((c) => c.id);
         await data.saveSummary(person, added,
             '(Example) Most comments say the pace is fast. The worked examples are popular.\n\nSuggested action: pause for a minute after each new step.', lastMonday);
@@ -203,6 +212,7 @@ app.use(createApp({
     storage,
     adminKey: ADMIN_KEY,
     checker,
+    feedback,
     installer: path.resolve(here, '..', '..', 'install.R').replaceAll('\\', '/'),
     now: () => new Date(),
     identity: {
@@ -217,6 +227,7 @@ const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(REAL ? 'Homework is checked by the real Claude. This costs money.'
         : 'Homework is checked by a simulated Claude. It knows only the practice exercises.');
     checker.start();
+    feedback.start();
     console.log(`Admin API key (practice only):  ${ADMIN_KEY}\nCtrl+C stops it.`);
 });
 server.on('error', (err) => {

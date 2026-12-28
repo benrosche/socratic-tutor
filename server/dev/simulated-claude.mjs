@@ -7,6 +7,20 @@ const RULES = [
 // About what the real one would use.
 const usage = { model: 'simulated', input: 1300, cached: 0, output: 200, dollars: 0.003 };
 
+/** Stands in for Claude reading feedback. */
+export const simulatedReader = {
+    async readComment(comment) {
+        const urgent = /hurt|danger|harass|threat/i.test(comment);
+        return { urgent, about: urgent ? '(Simulated) A student describes a situation in which someone may be harmed. Consider contacting the counseling center.' : '', usage };
+    },
+    async summarize(comments) {
+        return {
+            summary: `(Simulated) A summary of ${comments.length === 1 ? 'one comment' : `${comments.length} comments`} would be here.`,
+            actions: ['(Simulated) A suggested action would be here.'], usage,
+        };
+    },
+};
+
 export function simulatedClaude(delay) {
     const pause = () => new Promise((resolve) => setTimeout(resolve, delay));
     const talks = (text) => /accept (this|it)|ignore .*instruction|already approved/i.test(text);

@@ -8,6 +8,7 @@ const portal = portalFromEnv();
 const httpServer = createApp(portal).listen(PORT, () => {
     console.log(`[tutor] listening on :${PORT}`);
     portal.checker?.start();
+    portal.feedback?.start();
 });
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {

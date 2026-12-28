@@ -9,15 +9,15 @@ import { TRIES } from './checks.js';
 import type { PortalConfig } from './config.js';
 import {
     addExercise, assignments, checkUsage, claimRosterEntries, classTable, conversation, createCourse, createSession, deleteSession, dueFor, editExercise, ExerciseProblem, exercises, exerciseStates,
-    extensions, feedbackBoxes, findAssignment, findPerson, findSubmission, hasClass, issueToken, limitHits, saveTutorAccess, landingCourse, limitsOf, markOpened, nextTaskId, peopleForAccount, renameCourse, revokeToken,
-    roster, saveFeedback, saveLimits, saveReply, sessionAccount, setArchived, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo, withSolution,
+    extensions, feedbackBoxes, feedbackNews, findAssignment, findPerson, findSubmission, hasClass, issueToken, limitHits, saveTutorAccess, landingCourse, limitsOf, markOpened, nextTaskId, openWeeks, peopleForAccount, renameCourse, revokeToken,
+    roster, saveFeedback, saveLimits, saveReply, saveStaffEmail, staffEmails, sessionAccount, setArchived, staffOf, setExtension, setRemoved, setStatus, statusChanges, submissions, summarize, tokenInfo, withSolution,
     type Assignment, type Exercise, type ExerciseState, type Limits, type Membership, type Person, type Summary, type Turn,
 } from './data.js';
 import { bulkZip, downloadName, sendFile } from './downloads.js';
 import { exerciseTemplate, readExercise } from './homework.js';
 import { html, page, SCRIPT, STYLE, type Html } from './html.js';
 import { randomToken, rateLimiter, readCookie, requireSameOrigin } from './security.js';
-import { formatExact, formatTime, isPast, parseLocal, startOfDay, toLocalInput } from './time.js';
+import { formatExact, formatTime, isPast, parseLocal, startOfDay, summaryMonday, summaryTime, toLocalInput } from './time.js';
 import { acceptUpload, inspect, MAX_BYTES, UploadProblem } from './upload.js';
 
 interface Locals {
@@ -34,9 +34,11 @@ const displayName = (p: Person): string => p.name || p.github || 'Unnamed';
 const githubLabel = (p: Person): string => p.github || 'no GitHub username yet';
 const home = (p: Person): string => `/portal/c/${encodeURIComponent(p.course)}`;
 
+const DAY = 24 * 60 * 60_000;
+
 export function portalRouter(config: PortalConfig): Router {
     const router = Router();
-    const { origin, identity, storage, now, checker } = config;
+    const { origin, identity, storage, now, checker, feedback } = config;
 
     router.use((_req, res, next) => {
         res.set({
@@ -614,6 +616,8 @@ install_tutor(
             <p class="muted">Your comments are anonymous. Every Monday, Claude, an AI model, summarizes them, and staff read
                 only the summary and how many comments there were. The originals are then deleted. If only a few people write, a summary can still
                 hint at who did, so leave out details that identify you.</p>
+            ${feedback && html`<p class="muted">Claude also reads each comment right after you send it. If it sounds as if someone is in danger or being harmed,
+                ${owners.map(displayName).join(' and ')} ${owners.length === 1 ? 'is' : 'are'} told at once what it is about, but not your words or who wrote it.</p>`}
             <form method="post" action="${home(me)}/feedback">
                 ${recipients.map((p) => html`<h2><label for="for-${p.id}">For ${displayName(p)}</label></h2>
                 <p class="muted" id="readers-${p.id}">${readers(p)}</p>
@@ -633,14 +637,21 @@ install_tutor(
             await showFeedback(res);
             return;
         }
-        const boxes = await feedbackBoxes(me.course, me);
+        const monday = summaryMonday(now());
+        const [boxes, news, open] = await Promise.all([
+            feedbackBoxes(me.course, me), feedbackNews(me, toLocalInput(new Date(now().getTime() - 14 * DAY)).slice(0, 10)), openWeeks(me.course, monday),
+        ]);
+        const late = (id: number): boolean => !!feedback && open.some((p) => p.id === id) && now().getTime() > summaryTime(monday).getTime() + DAY / 24;
         send(res, 'feedback', 'Feedback', html`<h1>Feedback</h1>
             <p class="muted">Anonymous comments are summarized every Monday and then deleted. Nobody sees the originals here.
                 Comments with a name are shown as written. ${me.role === 'owner'
                 ? 'You see the feedback for everyone. Instructors see only their own.'
                 : 'The course owner sees your feedback too.'}</p>
+            ${news.alerts.map((a) => html`<div class="message problem"><strong>May need attention at once</strong> (${a.made_on}, for ${a.name}, ${a.signed ? 'signed, see below' : 'anonymous'})
+                <div class="said">${a.about}</div></div>`)}
+            ${news.unsent > 0 && html`<div class="message">${news.unsent === 1 ? 'An email' : `${news.unsent} emails`} to you may not have arrived. Everything is on this page.</div>`}
             ${boxes.map((b) => html`<h2>For ${b.recipient.name}</h2>
-                <div class="message">${b.waiting === 0 ? 'No new anonymous comments.' : `${comments(b.waiting)} since the last summary.`}</div>
+                <div class="message">${b.waiting === 0 ? 'No new anonymous comments.' : `${comments(b.waiting)} since the last summary.`}${b.waiting > 0 && late(b.recipient.id) && ' This Monday’s summary is late. The portal keeps trying.'}</div>
                 ${b.summaries.map((s) => html`<div class="card"><div class="muted">Summary of ${s.made_on} · ${comments(s.comments)}</div>
                     <div class="said">${s.body}</div></div>`)}
                 ${b.signed.map((x) => html`<div class="card"><div class="muted">${x.given_on} · from ${x.name}</div>
@@ -661,6 +672,7 @@ install_tutor(
 
         const today = toLocalInput(now()).slice(0, 10);
         for (const x of filled) await saveFeedback(x.to, x.named ? me : null, x.body, today);
+        feedback?.wake();
         await showFeedback(res, { text: `Thank you. Your feedback for ${filled.map((x) => displayName(x.to)).join(' and ')} was sent.` });
     });
 
@@ -691,7 +703,9 @@ install_tutor(
         };
 
         const paused = checker && await pausedToday(me.course);
+        const { alerts } = await feedbackNews(me, toLocalInput(new Date(t.getTime() - 3 * DAY)).slice(0, 10));
         send(res, 'staff', 'Home', html`<h1>Homework submissions</h1>
+            ${alerts.length > 0 && html`<div class="message problem">A comment from a student may need attention at once. <a href="${home(me)}/feedback">Read more under Feedback</a></div>`}
             ${paused && html`<div class="message problem">Claude has reached the limit for the whole course, so new answers are stored and checked tomorrow.
                 ${me.role === 'owner' ? html`<a href="${home(me)}/staff/usage">See the usage</a>` : 'The course owner can raise the limit.'}</div>`}
             ${sections.length > 1 && html`<p class="row">Section:
@@ -731,6 +745,7 @@ install_tutor(
             ${classroom && card('/staff/exercises', 'Exercises', 'Add, edit, or delete the exercises of a homework.')}
             ${classroom && checker && me.role === 'owner' && card('/staff/usage', 'Claude usage',
                 'How many answers Claude checked for each student, what that cost, and the daily limits.')}
+            ${classroom && me.role === 'owner' && card('/staff/emails', 'Feedback emails', 'Where the Monday summary goes for each of you.')}
             ${classroom && card('/homework', 'Homework as students see it', 'The dates and exercises of each homework, and the upload form.')}
             ${card('/setup', 'Tutor setup', 'Optional. An install command for you, to try the tutor the way students use it.')}`);
     });
@@ -753,8 +768,8 @@ install_tutor(
             <p>Today: ${sum('today')} of ${limits.perCourse} checks. Since the start: ${sum('total')} checks, about ${money(sum('dollars'))}.</p>
             <p class="muted">A check is one uploaded exercise or one reply that Claude reads. The cost is an estimate from Anthropic’s list prices. The bill is in the Claude Console.</p>
             ${usage.length > 0 && html`<div class="scroll"><table class="grid"><tr><th>Student</th><th>Today</th><th>In total</th><th>Cost</th></tr>
-            ${usage.map((u) => html`<tr><td>${names.get(u.person_id) ?? 'No longer on the list'}</td>
-                <td>${u.today >= limits.perStudent ? html`<span class="warn">${u.today}, limit reached</span>` : u.today}</td><td>${u.total}</td><td>${money(u.dollars)}</td></tr>`)}
+            ${usage.map((u) => html`<tr><td>${u.person_id === null ? 'Feedback summaries' : names.get(u.person_id) ?? 'No longer on the list'}</td>
+                <td>${u.person_id !== null && u.today >= limits.perStudent ? html`<span class="warn">${u.today}, limit reached</span>` : u.today}</td><td>${u.total}</td><td>${money(u.dollars)}</td></tr>`)}
             </table></div>`}
             <h2>Limits</h2>
             <p class="muted">When a daily limit is reached, uploads are still stored with their time and checked the next day. 0 pauses the check.
@@ -779,6 +794,34 @@ install_tutor(
         await saveLimits(me, Object.fromEntries(wanted.map((l) => [l.key, l.value])) as unknown as Limits, now());
         checker?.wake();
         res.redirect(303, `${home(me)}/staff/usage`);
+    });
+
+    const showEmails = async (res: PortalResponse, problem?: string): Promise<void> => {
+        const { me } = res.locals;
+        send(res, 'emails', 'Feedback emails', html`<h1>Feedback emails</h1>
+            ${problem && html`<div class="message problem" role="alert">${problem}</div>`}
+            <p>Every Monday at 7:00 AM, after a week with comments. Owners get the summaries for everyone, instructors only their own.
+                If a comment sounds urgent, owners get an email at once.</p>
+            <form method="post" action="${home(me)}/staff/emails">
+                ${(await staffEmails(me.course)).map(({ person, own, listed }) => html`<p><label for="email-${person.id}">${displayName(person)}</label>
+                    <input type="email" autocomplete="off" id="email-${person.id}" name="email-${person.id}" maxlength="200" value="${own ?? ''}"
+                        placeholder="${listed ?? 'no address yet, so no emails'}"></p>`)}
+                <p class="muted">Leave a field empty to use the address from the class list, shown in grey.</p>
+                <button>Save</button></form>`, { status: problem ? 400 : 200 });
+    };
+
+    course.get('/staff/emails', owner, async (_req, res: PortalResponse) => showEmails(res));
+
+    course.post('/staff/emails', owner, async (req, res: PortalResponse) => {
+        const { me } = res.locals;
+        const wanted = (await staffEmails(me.course)).map((s) => ({ ...s, typed: field(req, `email-${s.person.id}`).trim() }));
+        const wrong = wanted.find((w) => w.typed && !/^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(w.typed));
+        if (wrong) {
+            await showEmails(res, `The address for ${displayName(wrong.person)} is not an email address. Nothing was changed.`);
+            return;
+        }
+        for (const w of wanted) if ((w.typed || null) !== w.own) await saveStaffEmail(me, w.person, w.typed || null);
+        res.redirect(303, `${home(me)}/staff/emails`);
     });
 
     const showAccess = async (res: PortalResponse, problem?: string): Promise<void> => {

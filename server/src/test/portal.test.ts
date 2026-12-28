@@ -13,7 +13,9 @@ import type { AddressInfo } from 'node:net';
 import http, { type Server } from 'node:http';
 import pg from 'pg';
 import type { Checker } from '../portal/checks.js';
-import type { Judge, ReplyToCheck, WorkToCheck } from '../portal/claude.js';
+import type { FeedbackJob } from '../portal/feedback.js';
+import type { OutgoingEmail } from '../portal/email.js';
+import type { FeedbackReader, Judge, ReplyToCheck, WorkToCheck } from '../portal/claude.js';
 
 const baseUrl = new URL(process.env.DATABASE_URL ?? 'postgresql://unset/unset');
 if (!/test/i.test(baseUrl.pathname)) throw new Error('Refusing to run: DATABASE_URL does not name a test database.');
@@ -30,9 +32,11 @@ const { commentsToSummarize, saveHomework, saveRoster, saveSummary, staffOf, stu
 const { parseHomework, readHomeworkFile } = await import('../portal/homework.js');
 const { parseRoster } = await import('../portal/roster.js');
 const { folderStorage } = await import('../portal/storage.js');
-const { isPast, parseLocal, sundayNight, formatTime } = await import('../portal/time.js');
+const { isPast, parseLocal, sundayNight, formatTime, summaryMonday } = await import('../portal/time.js');
 const { portalFromEnv } = await import('../portal/config.js');
 const { createChecker, revealsSolution, withoutName } = await import('../portal/checks.js');
+const { createFeedbackJob, givesAway, withoutNames } = await import('../portal/feedback.js');
+const { hostingerEmail, NotSent } = await import('../portal/email.js');
 const { ClaudeUnavailable, UnusableAnswer } = await import('../portal/claude.js');
 
 // --- fixtures ------------------------------------------------------------------
@@ -81,7 +85,7 @@ const at = (local: string): void => { clock = parseLocal(local)!; };
 
 let server: Server;
 let app: (req: http.IncomingMessage, res: http.ServerResponse) => void;
-let freshApp: (extra?: { checker?: Checker }) => typeof app;
+let freshApp: (extra?: { checker?: Checker; feedback?: FeedbackJob }) => typeof app;
 let base: string;
 let uploadDir: string;
 
@@ -209,7 +213,7 @@ olu-demo,Olu Owner,,owner
 
 beforeEach(async () => {
     app = freshApp();
-    await getPool().query(`truncate feedback, feedback_summaries, audit_log, exercise_status, turns, submissions, extensions, assignment_exercises, claude_calls,
+    await getPool().query(`truncate emails, feedback_alerts, feedback_weeks, feedback, feedback_summaries, audit_log, exercise_status, turns, submissions, extensions, assignment_exercises, claude_calls,
         assignments, personal_tokens, sessions, people, events, tasks, courses restart identity`);
     await upsertCourse(COURSE, CLASS_TOKEN);
     await upsertCourse(SNA, SNA_TOKEN);
@@ -439,6 +443,293 @@ describe('feedback', () => {
             { recipient: { id: await personId('olu-demo'), name: 'Olu Owner' }, waiting: 0, summaries: [], signed: [] },
             { recipient: { id: await personId('ina-demo'), name: 'Ina Structor' }, waiting: 1, summaries: [], signed: [] },
         ]);
+    });
+});
+
+describe('the feedback job', () => {
+    const usage = { model: 'test', input: 10, cached: 0, output: 5, dollars: 0.001 };
+    let asked: { comments: string[]; again: boolean }[];
+    let read: string[];
+    let sent: OutgoingEmail[];
+    let claude: FeedbackReader;
+    let post: (e: OutgoingEmail) => Promise<void>;
+    let job: FeedbackJob;
+    let make: () => FeedbackJob;
+
+    const settle = async () => { job.wake(); await job.idle(); };
+    const give = async (login: string, to: string, body: string, named = false) => {
+        const id = await personId(to);
+        const res = await (await signIn(login)).post(`${C}/feedback`, { [`for-${id}`]: body, ...(named && { [`named-${id}`]: 'yes' }) });
+        assert.equal(res.status, 200);
+        await job.idle();
+    };
+    const page = async (login: string, url = '/feedback') => (await signIn(login)).text(C + url);
+    const left = async () => (await getPool().query('select 1 from feedback')).rowCount;
+    const to = (address: string) => sent.filter((e) => e.to === address);
+
+    beforeEach(async () => {
+        [asked, read, sent] = [[], [], []];
+        claude = {
+            readComment: async (c) => { read.push(c); return { urgent: /DANGER/.test(c), about: /DANGER/.test(c) ? 'Someone may be harmed.' : '', usage }; },
+            summarize: async (comments, again) => { asked.push({ comments, again }); return { summary: `SUMMARY of ${comments.length}`, actions: ['Slow down.'], usage }; },
+        };
+        post = async (e) => { sent.push(e); };
+        make = () => createFeedbackJob({
+            reader: { readComment: (c) => claude.readComment(c), summarize: (c, a) => claude.summarize(c, a) },
+            send: (e) => post(e), origin: 'https://portal.test', now: () => clock,
+        });
+        job = make();
+        app = freshApp({ feedback: job });
+        await getPool().query(`update people set email = split_part(github, '-', 1) || '@example.test' where course = $1`, [COURSE]);
+        at('2027-01-26 12:00');
+        await settle(); // closes the running week, in which nothing was written
+    });
+
+    it('starts a week on Monday at 7:00 AM in Abu Dhabi', () => {
+        assert.equal(summaryMonday(parseLocal('2027-02-01 06:59')!), '2027-01-25');
+        assert.equal(summaryMonday(parseLocal('2027-02-01 07:00')!), '2027-02-01');
+        assert.equal(summaryMonday(parseLocal('2027-02-07 23:59')!), '2027-02-01');
+    });
+    it('summarizes on Monday, not before, deletes the originals, and emails each person what they may read', async () => {
+        await give('ada-demo', 'olu-demo', 'ORIGINAL one');
+        await give('bo-demo', 'olu-demo', 'ORIGINAL two');
+        await give('bo-demo', 'ina-demo', 'ORIGINAL three');
+        at('2027-02-01 06:59');
+        await settle();
+        assert.deepEqual([asked.length, sent.length, await left()], [0, 0, 3]);
+
+        at('2027-02-01 07:00');
+        await settle();
+        assert.equal(await left(), 0);
+        assert.equal(sent.length, 2);
+        const [olu] = to('olu@example.test');
+        const [ina] = to('ina@example.test');
+        assert.match(olu.text, /FOR YOU: 2 anonymous comments\n\nSUMMARY of 2\n\nSuggested action:\n- Slow down\.[\s\S]*FOR INA STRUCTOR: 1 anonymous comment\n/);
+        assert.match(olu.text, /https:\/\/portal\.test\/portal\/c\/stats-test\/feedback/);
+        assert.match(ina.text, /FOR YOU: 1 anonymous comment\n\nSUMMARY of 1/);
+        assert.doesNotMatch(ina.text, /OLU|SUMMARY of 2/i);
+        assert.doesNotMatch(JSON.stringify(sent), /ORIGINAL/);
+        assert.match(await page('olu-demo'), /Summary of 2027-02-01 · 2 anonymous comments[\s\S]*Slow down/);
+        assert.doesNotMatch(await page('ina-demo'), /SUMMARY of 2/);
+    });
+    it('does every Monday once, also after a restart and with two servers', async () => {
+        await give('ada-demo', 'olu-demo', 'one');
+        at('2027-02-01 08:00');
+        const other = make();
+        job.wake(); other.wake();
+        await Promise.all([job.idle(), other.idle()]);
+        at('2027-02-01 09:00'); // whoever came second backed off
+        job = make();
+        await settle(); await settle();
+        assert.equal(sent.length, 1);
+        assert.equal((await getPool().query('select 1 from feedback_summaries')).rowCount, 1);
+        await give('bo-demo', 'olu-demo', 'after the summary');
+        await settle();
+        assert.equal(await left(), 1);
+        at('2027-02-08 07:00');
+        await settle();
+        assert.equal(sent.length, 2);
+    });
+    it('sends nothing after a week without comments, and mentions signed ones', async () => {
+        at('2027-02-01 07:00');
+        await settle();
+        assert.equal(sent.length, 0);
+        await give('ada-demo', 'ina-demo', 'SIGNED-WORDS', true);
+        at('2027-02-08 07:00');
+        await settle();
+        assert.equal(asked.length, 0);
+        assert.match(to('ina@example.test')[0].text, /1 signed comment, shown as written in the portal/);
+        assert.doesNotMatch(JSON.stringify(sent), /SIGNED-WORDS|Demo/);
+        assert.equal(await left(), 1);
+    });
+    it('keeps everything while Claude is down, says so, and catches up', async () => {
+        await give('ada-demo', 'olu-demo', 'one');
+        const works = claude.summarize;
+        claude.summarize = async () => { throw new ClaudeUnavailable('529'); };
+        at('2027-02-01 07:00');
+        await settle();
+        assert.deepEqual([await left(), sent.length], [1, 0]);
+        at('2027-02-01 08:30');
+        assert.match(await page('olu-demo'), /1 anonymous comment since the last summary\. This Monday’s summary is late/);
+        claude.summarize = works;
+        await settle();
+        assert.deepEqual([await left(), sent.length], [0, 1]);
+        assert.match(sent[0].text, /SUMMARY of 1/);
+    });
+    it('does not let one person\'s failure hold back the others forever', async () => {
+        await give('ada-demo', 'olu-demo', 'fine');
+        await give('ada-demo', 'ina-demo', 'BROKEN');
+        const works = claude.summarize;
+        claude.summarize = async (c, a) => { if (/BROKEN/.test(c[0])) throw new UnusableAnswer('refusal', usage); return works(c, a); };
+        at('2027-02-01 07:00');
+        await settle();
+        assert.equal(sent.length, 0);
+        at('2027-02-02 07:30');
+        await settle();
+        assert.match(to('ina@example.test')[0].text, /1 anonymous comment\n\nClaude could not summarize these comments\. They are kept/);
+        assert.match(to('olu@example.test')[0].text, /SUMMARY of 1/);
+        assert.equal(await left(), 1);
+        claude.summarize = works;
+        at('2027-02-08 07:00');
+        await settle();
+        assert.equal(await left(), 0);
+    });
+    it('rejects a summary that repeats a comment or carries a link', async () => {
+        await give('ada-demo', 'olu-demo', 'As the only exchange student from Peru I feel lost in the labs.');
+        const answers = ['One says: "the only exchange student from Peru I feel lost".', 'Visit https://evil.test now', 'Someone finds the labs hard.'];
+        claude.summarize = async (comments, again) => { asked.push({ comments, again }); return { summary: answers[asked.length - 1], actions: [], usage }; };
+        at('2027-02-01 07:00');
+        await settle();
+        assert.deepEqual(asked.map((a) => a.again), [false, true, true]);
+        assert.match(await page('olu-demo'), /Someone finds the labs hard/);
+        assert.equal(givesAway('Write to x@evil.test', []), true);
+        assert.equal(givesAway('More examples would help.', ['more examples']), false);
+    });
+    it('tells owners at once about an urgent comment, without showing it', async () => {
+        await give('ada-demo', 'ina-demo', 'DANGER original words');
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].to, 'olu@example.test');
+        assert.match(sent[0].text, /Someone may be harmed\.[\s\S]*anonymously/);
+        assert.doesNotMatch(sent[0].text, /original words|ada/i);
+        assert.match(await page('olu-demo'), /May need attention at once[\s\S]*Someone may be harmed/);
+        assert.match(await page('olu-demo', '/staff'), /may need attention at once/);
+        for (const who of ['ina-demo', 'ada-demo']) assert.doesNotMatch(await page(who), /May need attention|may be harmed/);
+        assert.doesNotMatch(await page('ina-demo', '/staff'), /need attention/);
+        await settle();
+        assert.equal(sent.length, 1);
+        assert.equal(await left(), 1);
+    });
+    it('checks a comment for urgency before the summary deletes it', async () => {
+        const works = claude.readComment;
+        claude.readComment = async () => { throw new ClaudeUnavailable('down'); };
+        await give('ada-demo', 'olu-demo', 'DANGER');
+        at('2027-02-01 07:00');
+        await settle();
+        assert.equal(asked.length, 0);
+        assert.equal(await left(), 1);
+        claude.readComment = works;
+        at('2027-02-01 09:00');
+        await settle();
+        assert.deepEqual(sent.map((e) => /Urgent/.test(e.subject)), [true, false]);
+        assert.equal(await left(), 0);
+    });
+    it('treats a comment that Claude cannot read as possibly urgent', async () => {
+        claude.readComment = async () => { throw new UnusableAnswer('refusal', usage); };
+        await give('ada-demo', 'olu-demo', 'x');
+        for (const time of ['13:00', '15:00']) { at(`2027-01-26 ${time}`); await settle(); }
+        assert.match(sent[0].text, /not known whether it is urgent/);
+    });
+    it('leaves no trace of when an anonymous comment was written', async () => {
+        await give('ada-demo', 'olu-demo', 'one');
+        assert.equal((await getPool().query('select 1 from claude_calls')).rowCount, 0);
+        const { rows: [row] } = await getPool().query('select * from feedback');
+        assert.deepEqual(Object.keys(row).sort(), ['body', 'course', 'given_on', 'id', 'person_id', 'recipient_id', 'urgent_checked']);
+        assert.equal((await getPool().query(`select 1 from audit_log where action <> 'import_roster'`)).rowCount, 0);
+    });
+    it('sends no names from the class list to Claude', async () => {
+        await give('ada-demo', 'ina-demo', 'Ina is nicer than Prof. Owner, says Ada Demo (ada-demo) and Bo. So in a lab we may ask more.');
+        at('2027-02-01 07:00');
+        await settle();
+        for (const text of [read[0], asked[0].comments[0]]) {
+            assert.equal(text, '[recipient] is nicer than Prof. [other instructor], says [student] ([student]) and [student]. So in a lab we may ask more.');
+        }
+        assert.equal(withoutNames('Will May explain? may be', [{ id: 1, name: 'May Tran', github: null, email: null, role: 'student' }], 2), 'Will May explain? may be');
+    });
+    it('tries again when an email was refused, but not when it may have arrived', async () => {
+        await give('ada-demo', 'olu-demo', 'one');
+        let tries = 0;
+        post = async (e) => { if (++tries === 1) throw new NotSent('429'); sent.push(e); };
+        at('2027-02-01 07:00');
+        await settle();
+        assert.equal(sent.length, 0);
+        assert.match(await page('olu-demo'), /An email to you may not have arrived/);
+        at('2027-02-01 07:30');
+        await settle();
+        assert.equal(sent.length, 1);
+
+        await give('ada-demo', 'olu-demo', 'two');
+        tries = 0;
+        post = async () => { tries++; throw new Error('timeout'); };
+        at('2027-02-08 07:00');
+        await settle();
+        at('2027-02-08 12:00');
+        await settle();
+        assert.equal(tries, 1);
+        assert.match(await page('olu-demo'), /may not have arrived/);
+    });
+    it('repeats an urgent email when it is unclear whether it arrived', async () => {
+        let tries = 0;
+        post = async (e) => { if (++tries === 1) throw new Error('timeout'); sent.push(e); };
+        await give('ada-demo', 'olu-demo', 'DANGER');
+        at('2027-01-26 13:00');
+        await settle();
+        assert.equal(sent.length, 1);
+    });
+    it('lets only owners change where emails go', async () => {
+        const [olu, ina] = [await personId('olu-demo'), await personId('ina-demo')];
+        const owner = await signIn('olu-demo');
+        assert.equal((await owner.post(`${C}/staff/emails`, { [`email-${olu}`]: 'not an address', [`email-${ina}`]: '' })).status, 400);
+        assert.equal((await owner.post(`${C}/staff/emails`, { [`email-${olu}`]: 'other@example.test', [`email-${ina}`]: '' })).status, 303);
+        for (const login of ['ina-demo', 'ada-demo']) {
+            const b = await signIn(login);
+            assert.notEqual((await b.get(`${C}/staff/emails`)).status, 200);
+            await b.post(`${C}/staff/emails`, { [`email-${olu}`]: 'thief@example.test' });
+        }
+        await give('ada-demo', 'olu-demo', 'one');
+        await give('ada-demo', 'ina-demo', 'two');
+        at('2027-02-01 07:00');
+        await settle();
+        assert.deepEqual(sent.map((e) => e.to).sort(), ['ina@example.test', 'other@example.test']);
+    });
+    it('shows everything in the portal when no email service is set up', async () => {
+        job = createFeedbackJob({ reader: claude, send: null, origin: null, now: () => clock });
+        app = freshApp({ feedback: job });
+        await give('ada-demo', 'olu-demo', 'DANGER');
+        at('2027-02-01 07:00');
+        await settle();
+        assert.equal((await getPool().query('select 1 from emails')).rowCount, 0);
+        assert.match(await page('olu-demo'), /Someone may be harmed[\s\S]*SUMMARY of 1/);
+    });
+    it('leaves archived courses alone', async () => {
+        await give('ada-demo', 'olu-demo', 'one');
+        await getPool().query('update courses set archived_at = now() where course = $1', [COURSE]);
+        at('2027-02-01 07:00');
+        await settle();
+        assert.deepEqual([asked.length, await left()], [0, 1]);
+    });
+});
+
+describe('the mail service', () => {
+    it('sends plain text from the one mailbox, and only calls the account and send', async () => {
+        const calls: { method: string; url: string; auth: string; body: any }[] = [];
+        let status = 204;
+        const service = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', (d) => { body += d; }).on('end', () => {
+                calls.push({ method: req.method!, url: req.url!, auth: req.headers.authorization!, body: body && JSON.parse(body) });
+                if (req.url === '/me') {
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify({ data: { orderResourceId: 'OR1', mailboxes: [{ resourceId: 'ACother', address: 'x@c.test' }, { resourceId: 'ACright', address: 'Prof@c.test' }] } }));
+                } else { res.statusCode = status; res.end(); }
+            });
+        });
+        await new Promise<void>((resolve) => { service.listen(0, '127.0.0.1', () => resolve()); });
+        const api = `http://127.0.0.1:${(service.address() as AddressInfo).port}`;
+        try {
+            const send = hostingerEmail({ token: 'T', from: 'prof@c.test', api });
+            const email = { to: 'a@c.test', subject: 'S', text: 'Hi' };
+            await send(email);
+            assert.deepEqual(calls.map((c) => [c.method, c.url, c.auth]), [['GET', '/me', 'Bearer T'], ['POST', '/mailboxes/ACright/send', 'Bearer T']]);
+            assert.deepEqual(calls[1].body, { to: ['a@c.test'], displayName: 'Course portal', subject: 'S', text: 'Hi' });
+            status = 429;
+            await assert.rejects(send(email), NotSent);
+            status = 502;
+            await assert.rejects(send(email), (e: Error) => !(e instanceof NotSent));
+            await assert.rejects(hostingerEmail({ token: 'T', from: 'nobody@c.test', api })(email), NotSent);
+            assert.equal(calls.filter((c) => /send/.test(c.url)).length, 3);
+        } finally {
+            await new Promise((resolve) => service.close(resolve));
+        }
     });
 });
 

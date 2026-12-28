@@ -1,5 +1,7 @@
 import { createChecker, type Checker } from './checks.js';
-import { claudeJudge } from './claude.js';
+import { claudeJudge, claudeReader } from './claude.js';
+import { hostingerEmail } from './email.js';
+import { createFeedbackJob, type FeedbackJob } from './feedback.js';
 import { githubIdentity, type IdentityProvider } from './identity.js';
 import { folderStorage, type FileStorage } from './storage.js';
 
@@ -16,6 +18,8 @@ export interface PortalConfig {
     adminKey: string | null;
     /** Checks homework with Claude. Without it, answers wait for staff. */
     checker?: Checker | null;
+    /** Summarizes feedback with Claude and emails staff. Without it, comments wait. */
+    feedback?: FeedbackJob | null;
     /** What the install command sources: the published install.R, or a local copy in development. */
     installer: string;
     /** The clock, so tests can stand on either side of a deadline. */
@@ -23,9 +27,11 @@ export interface PortalConfig {
 }
 
 export function portalFromEnv(env: NodeJS.ProcessEnv = process.env): PortalConfig {
-    const { PORTAL_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, UPLOAD_DIR, ADMIN_API_KEY, ANTHROPIC_API_KEY, HOMEWORK_MODEL } = env;
+    const { PORTAL_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, UPLOAD_DIR, ADMIN_API_KEY, ANTHROPIC_API_KEY, HOMEWORK_MODEL,
+        HOSTINGER_MAIL_TOKEN, EMAIL_FROM } = env;
+    const origin = PORTAL_URL ? new URL(PORTAL_URL).origin : null;
     return {
-        origin: PORTAL_URL ? new URL(PORTAL_URL).origin : null,
+        origin,
         identity: GITHUB_CLIENT_ID && GITHUB_CLIENT_SECRET
             ? githubIdentity(GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET)
             : null,
@@ -35,6 +41,12 @@ export function portalFromEnv(env: NodeJS.ProcessEnv = process.env): PortalConfi
         adminKey: ADMIN_API_KEY || null,
         checker: ANTHROPIC_API_KEY
             ? createChecker({ judge: claudeJudge({ apiKey: ANTHROPIC_API_KEY, model: HOMEWORK_MODEL }) })
+            : null,
+        feedback: ANTHROPIC_API_KEY
+            ? createFeedbackJob({
+                reader: claudeReader({ apiKey: ANTHROPIC_API_KEY, model: HOMEWORK_MODEL }), origin,
+                send: HOSTINGER_MAIL_TOKEN && EMAIL_FROM ? hostingerEmail({ token: HOSTINGER_MAIL_TOKEN, from: EMAIL_FROM }) : null,
+            })
             : null,
         installer: 'https://raw.githubusercontent.com/benrosche/socratic-tutor/master/install.R',
         now: () => new Date(),

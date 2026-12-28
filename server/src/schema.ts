@@ -262,6 +262,8 @@ create table if not exists feedback (
     body       text        not null,
     given_on   date        not null
 );
+-- Whether Claude has looked if it is urgent. No time is stored, for the reason above.
+alter table feedback add column if not exists urgent_checked boolean not null default false;
 
 -- What staff read instead of the anonymous comments. Owners see all summaries,
 -- instructors only their own.
@@ -273,6 +275,45 @@ create table if not exists feedback_summaries (
     body         text        not null,
     made_on      date        not null
 );
+
+-- One row per recipient and Monday, so that every week is summarized once.
+create table if not exists feedback_weeks (
+    recipient_id bigint      not null references people (id),
+    monday       date        not null,
+    course       text        not null,
+    summary_id   bigint      references feedback_summaries (id),   -- null: nothing to summarize, or not possible
+    missed       integer     not null default 0,                   -- comments Claude could not summarize; they wait for the next Monday
+    emailed      boolean     not null default false,               -- the course's Monday emails are written
+    primary key (recipient_id, monday)
+);
+
+-- Comments that sounded urgent, in Claude's words. Only owners see these.
+create table if not exists feedback_alerts (
+    id           bigserial   primary key,
+    course       text        not null,
+    recipient_id bigint      not null references people (id),
+    signed       boolean     not null,
+    about        text        not null,
+    made_on      date        not null
+);
+
+-- Another address for emails to staff than the one on the class list.
+alter table people add column if not exists notify_email text;
+
+-- Emails to staff, stored together with what they report, and then sent.
+create table if not exists emails (
+    id           bigserial   primary key,
+    course       text        not null,
+    recipient_id bigint      not null references people (id),
+    subject      text        not null,
+    body         text        not null,
+    created_at   timestamptz not null,
+    urgent       boolean     not null default false,               -- rather sent twice than not at all
+    next_try     timestamptz,                                      -- null: sent, being sent, unclear, or given up
+    tries        integer     not null default 0,
+    sent_at      timestamptz
+);
+create index if not exists emails_next_try_idx on emails (next_try) where next_try is not null;
 
 create table if not exists audit_log (
     id            bigserial   primary key,

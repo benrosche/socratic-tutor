@@ -1,6 +1,6 @@
 email,github,name,section,role
-,demo-owner,Olu Owner,,owner
-,demo-instructor,Ina Structor,,instructor
+olu@example.edu,demo-owner,Olu Owner,,owner
+ina@example.edu,demo-instructor,Ina Structor,,instructor
 ada@example.edu,demo-ada,Ada Example,REC5,student
 bo@example.edu,demo-bo,Bo Example,REC5,student
 cy@example.edu,demo-cy,Cy Example,REC5,student

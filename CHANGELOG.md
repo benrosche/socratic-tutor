@@ -24,6 +24,11 @@ inspired by [Keep a Changelog](http://keepachangelog.com/).
   under Manage. Off without `ANTHROPIC_API_KEY`. The schema change adds columns to `turns`,
   `exercise_status`, and `courses`, and the table `claude_calls`.
 
+- **Weekly feedback summaries** (`server/src/portal/feedback.ts`, `email.ts`): Claude summarizes
+  anonymous comments every Monday, the originals are deleted, and staff get an email. Urgent
+  comments are reported to owners at once. The schema change adds the tables `feedback_weeks`,
+  `feedback_alerts`, and `emails`, and the columns `feedback.urgent_checked` and `people.notify_email`.
+
 - **Homework solutions stay on the server.** `get_task_context` refuses tasks of kind
   `homework`, which the loader sets for notebooks named `*_homework`.
 

@@ -733,7 +733,8 @@ export async function saveLimits(actor: Person, limits: Limits, now: Date): Prom
 }
 
 export interface CheckUsage {
-    person_id: number;
+    /** Null for feedback summaries. */
+    person_id: number | null;
     today: number;
     total: number;
     dollars: number;
@@ -956,18 +957,203 @@ export async function commentsToSummarize(recipientId: number): Promise<{ id: nu
     );
 }
 
-/** Saves a summary and deletes exactly the comments it covers, so one that arrived meanwhile waits for the next. */
+/**
+ * Saves a Monday's summary and deletes exactly the comments it covers, so one that arrived
+ * meanwhile waits for the next. All or nothing: if anything fails, the comments are still there.
+ */
 export async function saveSummary(recipient: Person, commentIds: number[], body: string, day: string): Promise<void> {
     await transaction(async (db) => {
         const { rowCount } = await db.query(
             'delete from feedback where recipient_id = $1 and person_id is null and id = any($2)', [recipient.id, commentIds]
         );
         if (!rowCount || rowCount !== commentIds.length) throw new Error('These comments were already summarized.');
-        await db.query(
-            'insert into feedback_summaries (course, recipient_id, comments, body, made_on) values ($1, $2, $3, $4, $5)',
+        const { rows: [saved] } = await db.query<{ id: string }>(
+            'insert into feedback_summaries (course, recipient_id, comments, body, made_on) values ($1, $2, $3, $4, $5) returning id',
             [recipient.course, recipient.id, rowCount, body, day]
         );
+        // Fails if another server finished this Monday first.
+        await db.query(
+            'insert into feedback_weeks (course, recipient_id, monday, summary_id) values ($1, $2, $3, $4)',
+            [recipient.course, recipient.id, day, saved.id]
+        );
     });
+}
+
+/** Closes a Monday without a summary: there was nothing to summarize, or Claude could not do it. */
+export async function skipWeek(recipient: Person, day: string, missed: number): Promise<void> {
+    await getPool().query(
+        'insert into feedback_weeks (course, recipient_id, monday, missed) values ($1, $2, $3, $4) on conflict do nothing',
+        [recipient.course, recipient.id, day, missed]
+    );
+}
+
+/** Courses that are not archived, with their titles. */
+export async function runningCourses(): Promise<Map<string, string>> {
+    const rows = await many<{ course: string; title: string }>(
+        'select course, coalesce(title, course) as title from courses where archived_at is null order by course');
+    return new Map(rows.map((c) => [c.course, c.title]));
+}
+
+/** Staff whose summary for this Monday is not finished. */
+export async function openWeeks(course: string, day: string): Promise<Person[]> {
+    const done = await many<{ id: number }>('select recipient_id::int as id from feedback_weeks where course = $1 and monday = $2', [course, day]);
+    return (await staffOf(course)).filter((p) => !done.some((d) => d.id === p.id));
+}
+
+export interface NewComment {
+    id: number;
+    course: string;
+    recipient_id: number;
+    signed: boolean;
+    body: string;
+}
+
+/** Comments nobody has checked for urgency. For the feedback job only, like commentsToSummarize. */
+export async function uncheckedComments(): Promise<NewComment[]> {
+    return many<NewComment>(
+        `select id::int, course, recipient_id::int, person_id is not null as signed, body from feedback where not urgent_checked order by id`);
+}
+
+/** Names on the class list, to take them out of comments before Claude reads them. */
+export async function namesIn(course: string): Promise<{ id: number; name: string; github: string | null; email: string | null; role: Role }[]> {
+    return many('select id::int, name, github, email, role from people where course = $1', [course]);
+}
+
+export interface Email {
+    subject: string;
+    body: string;
+}
+
+/** Only people with an address get one. */
+async function writeEmail(db: pg.PoolClient, to: Person, email: Email, at: Date, urgent = false): Promise<void> {
+    await db.query(
+        `insert into emails (course, recipient_id, subject, body, urgent, created_at, next_try)
+         select course, id, $2, $3, $5, $4, $4 from people where id = $1 and coalesce(notify_email, email) is not null`,
+        [to.id, email.subject, email.body, at, urgent]
+    );
+}
+
+/** Where staff get their emails: `own` if an owner entered one, or else the address on the class list. */
+export async function staffEmails(course: string): Promise<{ person: Person; own: string | null; listed: string | null }[]> {
+    const rows = await many<{ id: number; own: string | null; listed: string | null }>(
+        'select id::int, notify_email as own, email as listed from people where course = $1', [course]);
+    return (await staffOf(course)).map((person) => {
+        const { own, listed } = rows.find((r) => r.id === person.id)!;
+        return { person, own, listed };
+    });
+}
+
+/** Null goes back to the address on the class list. */
+export async function saveStaffEmail(actor: Person, person: Person, address: string | null): Promise<void> {
+    await transaction(async (db) => {
+        await db.query('update people set notify_email = $2 where id = $1 and course = $3', [person.id, address, actor.course]);
+        await audit(db, { course: actor.course, actor, action: 'set_email', person });
+    });
+}
+
+/** Notes that a comment was checked, and if it is urgent, stores the alert with its email to the owners. */
+export async function finishCheck(comment: NewComment, alert: { about: string; email: Email | null } | null, at: Date, day: string): Promise<void> {
+    await transaction(async (db) => {
+        const { rowCount } = await db.query('update feedback set urgent_checked = true where id = $1 and not urgent_checked', [comment.id]);
+        if (!rowCount || !alert) return;
+        await db.query(
+            'insert into feedback_alerts (course, recipient_id, signed, about, made_on) values ($1, $2, $3, $4, $5)',
+            [comment.course, comment.recipient_id, comment.signed, alert.about, day]
+        );
+        const owners = (await staffOf(comment.course)).filter((p) => p.role === 'owner');
+        if (alert.email) for (const p of owners) await writeEmail(db, p, alert.email, at, true);
+    });
+}
+
+export interface WeekPart {
+    recipient: Person;
+    comments: number;
+    summary: string | null;
+    missed: number;
+    /** Comments with a name since the Monday before. */
+    signed: number;
+}
+
+/** Writes the Monday emails of a course, once. `compose` returns null for someone with nothing to read. */
+export async function writeWeekEmails(
+    course: string, day: string, at: Date, compose: (reader: Person, parts: WeekPart[]) => Email | null
+): Promise<void> {
+    const staff = await staffOf(course);
+    await transaction(async (db) => {
+        const { rows: open } = await db.query(
+            'select 1 from feedback_weeks where course = $1 and monday = $2 and not emailed for update', [course, day]);
+        if (open.length === 0) return;
+        const { rows } = await db.query<{ to: number; missed: number; comments: number | null; body: string | null; signed: number }>(
+            `select w.recipient_id::int as to, w.missed, s.comments, s.body,
+                    (select count(*)::int from feedback f where f.recipient_id = w.recipient_id and f.person_id is not null
+                       and f.given_on >= w.monday - 7 and f.given_on < w.monday) as signed
+             from feedback_weeks w left join feedback_summaries s on s.id = w.summary_id
+             where w.course = $1 and w.monday = $2`, [course, day]);
+        const parts = staff.flatMap((recipient) => rows.filter((r) => r.to === recipient.id)
+            .map((r) => ({ recipient, comments: r.comments ?? 0, summary: r.body, missed: r.missed, signed: r.signed })));
+        for (const reader of staff) {
+            const email = compose(reader, readableBy(reader, parts));
+            if (email) await writeEmail(db, reader, email, at);
+        }
+        await db.query('update feedback_weeks set emailed = true where course = $1 and monday = $2', [course, day]);
+    });
+}
+
+/** Owners read everyone's feedback, instructors only their own. */
+const readableBy = <T extends { recipient: { id: number } }>(reader: Person, parts: T[]): T[] =>
+    parts.filter((p) => reader.role === 'owner' || p.recipient.id === reader.id);
+
+export interface DueEmail extends Email {
+    id: number;
+    to: string;
+    tries: number;
+    urgent: boolean;
+    created_at: Date;
+}
+
+/**
+ * Takes the next email to send. If the server dies while sending, nobody knows whether it
+ * went out: an urgent one is due again after `until`, any other is not sent a second time.
+ */
+export async function claimEmail(at: Date, until: Date): Promise<DueEmail | undefined> {
+    const [email] = await many<DueEmail>(
+        `update emails e set next_try = case when e.urgent then $2::timestamptz end, tries = e.tries + 1 from people p
+         where p.id = e.recipient_id
+           and e.id = (select id from emails where next_try <= $1 order by next_try, id limit 1 for update skip locked)
+         returning e.id::int, coalesce(p.notify_email, p.email, '') as to, e.subject, e.body, e.tries, e.urgent, e.created_at`, [at, until]);
+    return email;
+}
+
+export async function emailSent(id: number, at: Date): Promise<void> {
+    await getPool().query('update emails set sent_at = $2, next_try = null where id = $1', [id, at]);
+}
+
+export async function emailLater(id: number, next: Date | null): Promise<void> {
+    await getPool().query('update emails set next_try = $2 where id = $1 and sent_at is null', [id, next]);
+}
+
+/** What the Feedback page tells `reader` besides the feedback itself. */
+export async function feedbackNews(reader: Person, since: string): Promise<{
+    alerts: { made_on: string; about: string; signed: boolean; name: string }[];
+    /** Emails to the reader that did not go out at the first try, or perhaps never. */
+    unsent: number;
+}> {
+    const [alerts, [mail]] = await Promise.all([
+        reader.role !== 'owner' ? [] : many<{ made_on: string; about: string; signed: boolean; name: string }>(
+            `select to_char(made_on, 'YYYY-MM-DD') as made_on, about, signed, coalesce(nullif(p.name, ''), p.github) as name
+             from feedback_alerts a join people p on p.id = a.recipient_id
+             where a.course = $1 and made_on >= $2 order by a.id desc`, [reader.course, since]),
+        many<{ unsent: number }>(
+            'select count(*)::int as unsent from emails where recipient_id = $1 and sent_at is null and tries > 0 and created_at >= $2', [reader.id, since]),
+    ]);
+    return { alerts, unsent: mail.unsent };
+}
+
+/** For the cost overview. Has neither a person nor, for a single comment, a record at all: see feedback.ts. */
+export async function logSummaryCall(course: string, u: { model: string; input: number; cached: number; output: number; dollars: number }, at: Date): Promise<void> {
+    await getPool().query(
+        `insert into claude_calls (course, model, input_tokens, cached_tokens, output_tokens, dollars, at) values ($1, $2, $3, $4, $5, $6, $7)`,
+        [course, u.model, u.input, u.cached, u.output, u.dollars, at]);
 }
 
 /** The people students can address feedback to, owners first. */

@@ -45,6 +45,15 @@ export function startOfDay(moment: Date): Date {
 
 export const nextMidnight = (moment: Date): Date => new Date(startOfDay(moment).getTime() + DAY);
 
+/** The Monday whose feedback summary is due: a week starts on Monday, 7:00 AM. As "2027-01-25". */
+export function summaryMonday(moment: Date): string {
+    const day = new Date(moment.getTime() + (4 - 7) * 60 * MINUTE);
+    return new Date(day.getTime() - ((day.getUTCDay() + 6) % 7) * DAY).toISOString().slice(0, 10);
+}
+
+/** 7:00 AM in Abu Dhabi on that Monday. */
+export const summaryTime = (monday: string): Date => new Date(`${monday}T07:00:00${UTC_OFFSET}`);
+
 const FORMAT = new Intl.DateTimeFormat('en-US', {
     timeZone: TIME_ZONE,
     weekday: 'short',
